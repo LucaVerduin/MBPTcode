@@ -27,6 +27,8 @@ the .h5); the pieces it calls live in
 """
 import numpy as np
 
+import os
+
 import h5py
 from pyscf import lib
 from src.Solvers.diis import DIIS
@@ -531,3 +533,32 @@ def solve_qp_energy_scgw(mf, mol, nocc, ref_file=None, method='ISDF', grid_kind=
 
     return finish_qp_from_pade(mf, mol, pade_Z, pade_A, F, mu, E_gm,
                                 save_file=save_file, **kwargs)
+
+###### BSE wrapper functions below #######
+
+def _scgw_h5_ready(path):
+    """True if `path` holds what BSE@scGW needs from a scGW run."""
+    if not os.path.isfile(path):
+        return False
+    with h5py.File(path, 'r') as f:
+        g = f.get('scgw')
+        return (g is not None and all(k in g for k in ('W0_aux', 'isdf_D', 'F_mo', 'mu'))
+                and any(k in g for k in ('sigma_mo', 'pade')))
+
+
+def solve_bse_scgw(mf, mol, nocc, save_file, auxbasis=None, factors=None, rerun=False, **scgw_kwargs):
+    save_file = save_file[:-3] if save_file.endswith('.h5') else save_file
+    h5_file = save_file + '.h5'
+    if rerun or not _scgw_h5_ready(h5_file):
+        solve_qp_energy_scgw(mf, mol, nocc, method='ISDF', factors=factors, auxbasis=auxbasis,
+                             save_file=save_file, save_sigma=True, save_W0=True, save_pade=True,
+                             **{'eta': 5e-3, 'analysis': 'separate', **scgw_kwargs})
+    else:
+        print(f"Reusing {h5_file} (rerun=True redoes scGW)")
+    # ... then: load, build H_qp, solve_bse_isdf (see run_test_bse_exp.py)
+
+
+
+
+
+# Maybe add factors to non_kwargs but optional argument
