@@ -724,9 +724,13 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
        (within the occupied and virtual blocks for 'one-body').
 
     method: 'ISDF', the separable factors of the scGW run (isdf_D, isdf_X_ao
-        from the .h5, the gauge of W0_aux). mf, mol and nocc must be those of
-        the scGW run (closed shell, no frozen core).
-    factors: precomputed `separable_factors`, only used when scGW runs.
+        from the .h5, the gauge of W0_aux), or 'RI', the RI tensor of
+        `auxbasis` rebuilt by `build_B_ri` (the Cholesky gauge W0_aux was saved
+        in; never pyscf's with_df, whose aux index may be rotated). mf, mol and
+        nocc must be those of the scGW run (closed shell, no frozen core).
+    auxbasis: required for 'RI' (checked against the one the .h5 records);
+        for 'ISDF' only used when scGW runs and builds its factors.
+    factors: precomputed `separable_factors`, only used when ISDF scGW runs.
     numerics: the BSE's `Numerics` (nroots, conv_tol, ...); None for defaults.
 
     Returns (omega, X, Y, info), omega in Hartree, X and Y (nocc * nvir, nroots)
@@ -740,11 +744,14 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
     from src.SingleReference.BSE.solve import isdf_bse_factors, oscillator_strengths
     from src.SingleReference.LinearResponse.davidson import (davidson_flags,
                                                              solve_casida_davidson)
-    from src.SingleReference.LinearResponse.linear_response import LinearResponseSolver
+    from src.SingleReference.LinearResponse.linear_response import (
+        LinearResponseSolver, static_screened_coulomb_aux)
 
     method, kernel, orbitals = method.upper(), kernel.lower(), orbitals.lower()
-    if method != 'ISDF':
-        raise NotImplementedError(f'method={method!r}: only ISDF so far')
+    if method not in ('ISDF', 'RI'):
+        raise ValueError(f"method={method!r}; choose 'ISDF' or 'RI'")
+    if method == 'RI' and auxbasis is None:
+        raise ValueError("method='RI' needs auxbasis (the scGW run's)")
     if kernel not in ('scgw', 'rpa'):
         raise ValueError(f"kernel={kernel!r}; choose 'scgw' or 'rpa'")
     if orbitals not in ('rotate', 'one-body'):
@@ -772,19 +779,30 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
                          f'{np.asarray(mf.mo_coeff).shape}')
     if int(data.get('nocc', nocc)) != nocc or int(data.get('frozen_core', 0)) != 0:
         raise ValueError(f'{h5_file} has another nocc / frozen-core setup')
-    D, X_ao = data['isdf_D'], data['isdf_X_ao']
-    naux = D.shape[1]
+    if method == 'ISDF':
+        D, X_ao = data['isdf_D'], data['isdf_X_ao']
+        naux = D.shape[1]
+    else:
+        aux_saved = _as_str(data.get('auxbasis', auxbasis))
+        if aux_saved.lower() != str(auxbasis).lower():
+            raise ValueError(f'{h5_file} used auxbasis {aux_saved}, not {auxbasis}')
+        B0 = build_B_ri(mol, C0, auxbasis)
+        naux = B0.shape[0]
     if W0_aux.shape != (naux, naux):
         raise ValueError(f'W0_aux {W0_aux.shape} does not match naux = {naux}')
 
-    # The kernel's orbital-dependent input in the orbitals C0 @ U_x. coords
-    # (factors[3]) are only read by MPI-sliced factors, so None serially.
+    # The kernel's orbital-dependent input in the orbitals C0 @ U_x: the ISDF
+    # factors (coords, factors[3], are only read by MPI-sliced factors, so
+    # None serially) or the RI tensor B'[P] = U_x^T B0[P] U_x.
     def kernel_factor(U_x):
-        C_x = C0 @ U_x
-        return (X_ao @ C_x, D, X_ao, None)
+        if method == 'ISDF':
+            return (X_ao @ (C0 @ U_x), D, X_ao, None)
+        return np.matmul(U_x.T, np.matmul(B0, U_x))
 
     def rpa_W(e_s, U_s):
         """Static RPA W in the aux gauge, screened at (C0 U_s, e_s)."""
+        if method == 'RI':
+            return static_screened_coulomb_aux(np.asarray(e_s, float), kernel_factor(U_s), nocc)
         mf_s = mf.copy()
         mf_s.mo_coeff, mf_s.mo_energy = C0 @ U_s, np.asarray(e_s, float)
         return isdf_bse_factors(mf_s, mol, nocc, factors=kernel_factor(U_s),
@@ -814,9 +832,17 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
     mf_x = mf.copy()
     mf_x.mo_coeff, mf_x.mo_energy = C0 @ U_x, np.asarray(eps, float)
     timings = {}
-    lr = LinearResponseSolver(np.asarray(eps, float), spin_mode='restricted')
+    # ISDF: the separable block action; RI: the DF block action on B'
+    # (isdf_factors=None), each with W_aux in its own gauge.
+    if method == 'ISDF':
+        lr = LinearResponseSolver(np.asarray(eps, float), spin_mode='restricted')
+        isdf_x = kernel_factor(U_x)
+    else:
+        lr = LinearResponseSolver(np.asarray(eps, float), coeff_df=kernel_factor(U_x),
+                                  spin_mode='restricted')
+        isdf_x = None
     omega, X, Y = solve_casida_davidson(lr, nocc, numerics=numerics, polarizability='BSE',
-                                        W_aux=W_aux, isdf_factors=kernel_factor(U_x),
+                                        W_aux=W_aux, isdf_factors=isdf_x,
                                         spin=spin, tda=tda, one_body=one_body,
                                         timings=timings)
     flags = davidson_flags(timings)
