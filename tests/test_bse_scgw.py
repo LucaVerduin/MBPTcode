@@ -1,0 +1,154 @@
+"""BSE@scGW end to end: scGW runs, its static quasiparticle Hamiltonian feeds
+the package's BSE drivers, and the two factorizations agree.
+
+`solve_bse_scgw` runs scGW (ISDF and RI, water/cc-pVDZ), folds the converged
+F and Pade-continued Sigma into a static H_qp and solves the BSE through
+`solve_bse`. Claims checked here, none of them a stored number:
+
+  - ISDF and RI give the same QP gap and roots (the fit is not the physics);
+  - the 'diag' and 'qsgw' H_qp put the HOMO and LUMO close to the peaks of
+    the scGW spectral function, 'qsgw' (which keeps the off-diagonal Sigma)
+    at least as close as 'diag' (which drops it): the peaks are poles of the
+    full G, so a static projection is near them, not on them;
+  - 'one-body' differs from 'rotate' only by the occupied-virtual mixing it
+    drops, and 'diag' has no off-diagonal part, so the two coincide there;
+  - a second call reuses the .h5 instead of rerunning scGW, with the same
+    roots, and a file of the other method or a bad option is refused.
+
+Slow tier: two scGW cycles take about a minute on a workstation.
+"""
+import numpy as np
+import pytest
+from pyscf import gto, scf
+
+import src.SingleReference.GW.scgw as scgw
+from src.Base.numerics.numerics import Numerics
+from src.SingleReference.GW.scgw import solve_bse_scgw, solve_qp_energy_scgw
+from src.SingleReference.GW.space_time import separable_factors
+from tests.isdf_test_grid import g1
+from tests.molecules import WATER
+from tests.pins import assert_same
+
+EV = 27.211386245988
+AUX = 'cc-pvdz-ri'
+NUM = Numerics(bse={'nroots': 3})
+ISDF_RI_TOL = 2e-3 / EV        # Ha; measured 0.2 meV on the roots and the gap
+# Ha; H_qp eigenvalue vs spectral peak. Measured (independent of the real-axis
+# eta): diag HOMO 8.3, LUMO 13.2 meV; qsgw HOMO 6.2, LUMO 0.8 meV.
+PEAK_TOL = 20e-3 / EV
+OV_TOL = 0.05 / EV             # Ha; what the dropped occupied-virtual block may move
+
+
+@pytest.fixture(scope='module')
+def water(tmp_path_factory):
+    mol = gto.M(atom=WATER, basis='cc-pvdz', verbose=0)
+    mf = scf.RHF(mol).run()
+    nocc = mol.nelectron // 2
+    d = tmp_path_factory.mktemp('bse_scgw')
+    files = {'ISDF': str(d / 'water_ISDF'), 'RI': str(d / 'water_RI')}
+    factors = separable_factors(mf, mol, auxbasis=AUX, counts=g1(mol))
+    first = {}
+    for method in ('ISDF', 'RI'):           # runs scGW once per method
+        first[method] = solve_bse_scgw(mf, mol, nocc, files[method], method=method,
+                                       auxbasis=AUX, factors=factors if method == 'ISDF' else None,
+                                       hqp='diag', numerics=NUM, verbose=False)
+    return dict(mol=mol, mf=mf, nocc=nocc, files=files, first=first)
+
+
+def _bse(w, method, **kw):
+    return solve_bse_scgw(w['mf'], w['mol'], w['nocc'], w['files'][method], method=method,
+                          auxbasis=AUX, numerics=NUM, verbose=False, **kw)
+
+
+@pytest.mark.parametrize('hqp', ['diag', 'qsgw'])
+def test_isdf_and_ri_agree(water, hqp):
+    isdf = _bse(water, 'ISDF', hqp=hqp)
+    ri = _bse(water, 'RI', hqp=hqp)
+    assert abs(isdf[3]['gap'] - ri[3]['gap']) < ISDF_RI_TOL
+    assert np.max(np.abs(isdf[0] - ri[0])) < ISDF_RI_TOL
+
+
+@pytest.fixture(scope='module')
+def peak_errors(water):
+    """|H_qp eigenvalue - spectral peak| at the HOMO and LUMO, per H_qp kind."""
+    w = water
+    nocc = w['nocc']
+    peaks = solve_qp_energy_scgw(w['mf'], w['mol'], nocc, ref_file=w['files']['ISDF'] + '.h5',
+                                 method='ISDF', eta=5e-3, analysis='separate')[0]
+    errors = {}
+    for hqp in ('diag', 'qsgw'):
+        e_qp = _bse(w, 'ISDF', hqp=hqp)[3]['e_qp']
+        # 'separate' gives one peak per orbital of F, in eps_F order; HOMO and
+        # LUMO are the same orbitals in both orderings here (no crossing at the gap)
+        errors[hqp] = np.abs(e_qp[[nocc - 1, nocc]] - peaks[[nocc - 1, nocc]])
+    return errors
+
+
+@pytest.mark.parametrize('hqp', ['diag', 'qsgw'])
+def test_hqp_puts_homo_and_lumo_near_the_spectral_peaks(peak_errors, hqp):
+    assert np.all(peak_errors[hqp] < PEAK_TOL), (hqp, peak_errors[hqp] * EV)
+
+
+def test_qsgw_is_at_least_as_close_to_the_peaks_as_diag(peak_errors):
+    assert peak_errors['qsgw'].max() <= peak_errors['diag'].max(), \
+        {k: v * EV for k, v in peak_errors.items()}
+
+
+def test_one_body_differs_from_rotate_only_by_the_dropped_ov_block(water):
+    rot = _bse(water, 'ISDF', hqp='qsgw', orbitals='rotate')
+    ob = _bse(water, 'ISDF', hqp='qsgw', orbitals='one-body')
+    assert ob[3]['max_H_ov'] is not None and ob[3]['max_H_ov'] > 0
+    assert np.max(np.abs(rot[0] - ob[0])) < OV_TOL
+
+
+def test_diag_one_body_is_diag_rotate(water):
+    rot = _bse(water, 'RI', hqp='diag', orbitals='rotate')
+    ob = _bse(water, 'RI', hqp='diag', orbitals='one-body')
+    assert_same(ob[0], rot[0], quantity='root', label="diag: one-body is rotate")
+
+
+@pytest.mark.parametrize('method', ['ISDF', 'RI'])
+def test_a_second_call_reuses_the_file(water, method, monkeypatch):
+    def no_rerun(*a, **k):
+        raise AssertionError('scGW reran although the .h5 holds what the BSE needs')
+    monkeypatch.setattr(scgw, 'solve_qp_energy_scgw', no_rerun)
+    again = _bse(water, method, hqp='diag')
+    assert_same(again[0], water['first'][method][0], quantity='root',
+                label=f'{method} reused')
+
+
+def test_kernel_and_info(water):
+    scgw_w = _bse(water, 'ISDF', hqp='diag', kernel='scgw')
+    rpa_w = _bse(water, 'ISDF', hqp='diag', kernel='rpa')
+    # same diagonal and orbitals: only W differs, and it matters
+    assert_same(scgw_w[3]['eps'], rpa_w[3]['eps'], quantity='energy', label='same diagonal')
+    assert np.max(np.abs(scgw_w[0] - rpa_w[0])) > 1e-3
+    info = scgw_w[3]
+    for key in ('e_qp', 'U', 'mo_coeff', 'gap', 'W_aux', 'oscillator_strength',
+                'exciton_descriptors', 'davidson_flags', 'hqp_info', 'h5_file'):
+        assert key in info, key
+    assert len(info['oscillator_strength']) == NUM.bse.nroots
+
+
+def test_a_file_of_the_other_method_is_refused(water):
+    w = water
+    with pytest.raises(ValueError, match='ISDF run, not RI'):
+        solve_bse_scgw(w['mf'], w['mol'], w['nocc'], w['files']['ISDF'], method='RI',
+                       auxbasis=AUX, numerics=NUM, verbose=False)
+
+
+@pytest.mark.parametrize('kw, match', [
+    ({'method': 'RI', 'auxbasis': None}, 'needs auxbasis'),
+    ({'hqp': 'nonsense'}, 'hqp='),
+    ({'kernel': 'nonsense'}, 'kernel='),
+    ({'orbitals': 'nonsense'}, 'orbitals='),
+    ({'method': 'nonsense'}, 'method='),
+])
+def test_bad_options_are_refused(water, kw, match):
+    w = water
+    args = dict(method='ISDF', auxbasis=AUX, **{k: v for k, v in kw.items()
+                                                 if k not in ('method', 'auxbasis')})
+    args.update({k: v for k, v in kw.items() if k in ('method', 'auxbasis')})
+    with pytest.raises(ValueError, match=match):
+        solve_bse_scgw(w['mf'], w['mol'], w['nocc'], w['files']['ISDF'], numerics=NUM,
+                       verbose=False, **args)

@@ -9,6 +9,7 @@ pytest test_bse_force_residual_quick.py
 pytest test_bse_force_residual_tolerance.py
 pytest test_bse_grid_adjoint.py
 pytest test_bse_grid_adjoint_ranks.py
+pytest test_bse_scgw.py
 pytest test_bse_upfolded.py
 script test_cc_polarizability.py
 pytest test_chain_record.py
