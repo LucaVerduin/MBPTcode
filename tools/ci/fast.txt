@@ -31,6 +31,7 @@ script test_bn_unrestricted_excitations.py
 pytest test_brueckner_reference.py
 pytest test_bse_df_driver.py
 script test_bse_screening_energies.py
+pytest test_bse_external_inputs.py
 pytest test_bse_solver_choice.py
 script test_casida_build_inplace.py
 script test_casida_memory.py
