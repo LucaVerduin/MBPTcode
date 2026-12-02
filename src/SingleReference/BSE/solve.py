@@ -60,7 +60,8 @@ from src.SingleReference.LinearResponse.casida import CasidaSolver, solver_choic
 from src.SingleReference.LinearResponse.davidson import (
     CasidaBreakdown, bse_settings, casida_action, davidson_flags,
     probe_after_solve, run_davidson, solve_casida_davidson,
-    unstable_reference)
+    unstable_reference, with_one_body)
+from src.Base.environment_seam import environment_of
 from src.SingleReference.LinearResponse.davidson_shared import check_preconditioner
 from src.SingleReference.LinearResponse.exciton_descriptors import exciton_descriptors
 from src.SingleReference.LinearResponse.linear_response import (
@@ -72,10 +73,15 @@ from src.SingleReference.LinearResponse.space_time import (
 INTEGRALS = ('isdf', 'df', 'full')
 
 #: Keywords each half of the route matrix accepts on top of the front end's own.
-DAVIDSON_KWARGS = ('progress',)
+#: `W_aux` (a static W handed in) and `one_body` (the off-diagonal blocks of a
+#: quasiparticle Hamiltonian added to A) reach both matrix-free routes; the
+#: dense route builds its own W and A.
+DAVIDSON_KWARGS = ('progress', 'W_aux', 'one_body')
 DENSE_KWARGS = ()
 ISDF_KWARGS = ('factors', 'auxbasis', 'radii', 'counts', 'n_start',
-               'grid_accuracy', 'distribute', 'comm')
+               'grid_accuracy', 'distribute', 'comm', 'W_aux_gauge')
+#: The DF route's own three-index factor handed in, the gauge of a `W_aux`.
+DF_KWARGS = ('coeff_df',)
 #: The two of those that only the matrix-free ISDF route can act on: it is the
 #: Davidson block action and the GW tau axis that are divided over ranks, and
 #: the separable fit itself takes neither keyword. The dense route refuses them
@@ -134,7 +140,11 @@ def solve_bse(mf, mol=None, nocc=None, numerics=None, solver='davidson',
     route that was not chosen: `progress` is the Davidson iteration's; `factors`, `auxbasis`, `radii`, `counts`, `n_start`
     and `grid_accuracy` belong to the separable fit, and `distribute`/`comm` to the
     matrix-free ISDF route that divides the tau axis and the rows of Zt over
-    MPI ranks. `gw_kwargs` reaches the GW step on any route, and `tda`
+    MPI ranks. A static W built elsewhere reaches either Davidson route as
+    `W_aux`, in the gauge of the factor it is paired with: `factors` and
+    `W_aux_gauge` on the ISDF route, `coeff_df` on the DF route; `one_body`
+    adds the off-diagonal blocks of a quasiparticle Hamiltonian to A beside an
+    explicit `qp` (see `solve_bse_df`). `gw_kwargs` reaches the GW step on any route, and `tda`
     (the Tamm-Dancoff BSE, A X = omega X with Y = 0) every solver: the
     Davidson routes then diagonalize the A half of their block action.
 
@@ -218,12 +228,16 @@ def _check_route_kwargs(solver, integrals, route_kwargs):
         allowed |= set(ISDF_KWARGS)
         if solver != 'davidson':
             allowed -= set(ISDF_MPI_KWARGS)
+    elif integrals == 'df' and solver == 'davidson':
+        allowed |= set(DF_KWARGS)
     unknown = sorted(set(route_kwargs) - allowed)
     if not unknown:
         return
     owner = {key: route for route, keys in (("solver='davidson'", DAVIDSON_KWARGS),
                                             ("solver='dense'", DENSE_KWARGS),
                                             ("integrals='isdf'", ISDF_KWARGS),
+                                            ("solver='davidson' with "
+                                             "integrals='df'", DF_KWARGS),
                                             ("solver='davidson' with "
                                              "integrals='isdf'", ISDF_MPI_KWARGS))
              for key in keys}
@@ -552,6 +566,39 @@ def qp_diagonal(mf, mol, nocc, integrals, qp, self_consistency, screen_at,
             'evgw': evgw_info}
 
 
+def _check_one_body(one_body, qp, nocc, nmo):
+    """Refuse a `one_body` term that does not fit the pair space.
+
+    one_body = ((o, H_oo), (v, H_vv)): occupied and virtual positions with
+    symmetric blocks whose diagonal is zero (`with_one_body`). It completes a
+    quasiparticle Hamiltonian whose diagonal is the explicit `qp` array; beside
+    a diagonal the driver computes itself ('G0W0', evGW, BSE@mean-field) it
+    would couple a spectrum it was not built for, so it is refused there.
+    """
+    if one_body is None:
+        return
+    if qp is None or qp is False or isinstance(qp, str):
+        raise ValueError(f'one_body beside qp={qp!r}: it completes an explicit '
+                         'quasiparticle Hamiltonian, so hand its diagonal in as '
+                         'the qp array')
+    try:
+        (o, h_oo), (v, h_vv) = one_body
+    except (TypeError, ValueError):
+        raise TypeError('one_body is ((o, H_oo), (v, H_vv))') from None
+    for name, idx, h, n in (('occupied', o, h_oo, nocc), ('virtual', v, h_vv, nmo - nocc)):
+        idx, h = np.asarray(idx), np.asarray(h, float)
+        if h.shape != (len(idx), len(idx)):
+            raise ValueError(f'one_body {name} block has shape {h.shape} for '
+                             f'{len(idx)} positions')
+        if len(idx) and (idx.min() < 0 or idx.max() >= n):
+            raise ValueError(f'one_body {name} positions outside [0, {n})')
+        if not np.allclose(h, h.T, atol=1e-10):
+            raise ValueError(f'one_body {name} block is not symmetric')
+        if np.any(np.abs(np.diag(h)) > 1e-12):
+            raise ValueError(f'one_body {name} block has a nonzero diagonal: '
+                             'the diagonal belongs in qp')
+
+
 def solve_bse_isdf(mf, mol, nocc, numerics=None, qp='G0W0', factors=None,
                    auxbasis=None, radii=None, counts=None, probe=False,
                    gw_kwargs=None, progress=None, n_start=None,
@@ -559,7 +606,7 @@ def solve_bse_isdf(mf, mol, nocc, numerics=None, qp='G0W0', factors=None,
                    spin='singlet', grid_accuracy=None, distribute=None,
                    comm=None, sigma_x_matrix=None, W_aux=None,
                    W_aux_gauge=None, guess=None, tda=False,
-                   refuse_unconverged=False):
+                   refuse_unconverged=False, one_body=None):
     """BSE by the ISDF matrix-free Davidson: mean field in, excitations out.
 
     The calling sequence:
@@ -694,6 +741,12 @@ def solve_bse_isdf(mf, mol, nocc, numerics=None, qp='G0W0', factors=None,
     (`davidson_flags`); True raises `DavidsonNotConverged`.
     `run_davidson`'s.
 
+    one_body: ((o, H_oo), (v, H_vv)), the off-diagonal occupied-occupied and
+    virtual-virtual blocks of a quasiparticle Hamiltonian in these orbitals,
+    added to A as d_ij H_ab - d_ab H_ij (`with_one_body`); B is untouched.
+    Only beside an explicit `qp` array, its diagonal (`_check_one_body`). The
+    action the Davidson and the (A-B) probe after it read is the coupled one.
+
     Returns (omega, X, Y, info); info carries eps / eps_mf / factors / W_aux /
     min_eig_amb (None when the probe did not run; under 'sign' the Ritz value
     whose sign was proven, an upper bound on the minimum), length-gauge
@@ -735,6 +788,7 @@ def solve_bse_isdf(mf, mol, nocc, numerics=None, qp='G0W0', factors=None,
             f'W_aux_gauge={SEPARABLE_AUX_GAUGE!r}.')
     if W_aux is None and W_aux_gauge is not None:
         raise TypeError('W_aux_gauge is read only beside W_aux')
+    _check_one_body(one_body, qp, nocc, np.asarray(mf.mo_coeff).shape[-1])
     comm = current_comm() if comm is None else comm
     mpi_comm, rank, nranks = (grid_comm(comm) if _takes_comm(distribute, comm)
                               else (None, 0, 1))
@@ -856,6 +910,7 @@ def solve_bse_isdf(mf, mol, nocc, numerics=None, qp='G0W0', factors=None,
     apply_AB, diag_d = casida_action(lr, nocc, 'BSE', W_aux, factors,
                                       conv_tol, spin=spin, comm=action_comm,
                                       timings=t, tda=tda)
+    apply_AB = with_one_body(apply_AB, one_body, action_comm)
     try:
         omega, X, Y = run_davidson(apply_AB, diag_d, nroots, conv_tol,
                                     max_cycle, None, guess_factor, stats=stats,
@@ -898,7 +953,8 @@ def solve_bse_isdf(mf, mol, nocc, numerics=None, qp='G0W0', factors=None,
 def solve_bse_df(mf, mol, nocc, numerics=None, qp='G0W0', probe=False,
                  gw_kwargs=None, progress=None, self_consistency='G0W0',
                  screen_at='mean-field', spin='singlet', tda=False,
-                 refuse_unconverged=False):
+                 refuse_unconverged=False, coeff_df=None, W_aux=None,
+                 one_body=None):
     """BSE by the density-fitted matrix-free Davidson: mean field in, excitations out.
 
     The twin of `solve_bse_isdf` on pyscf's own Coulomb-fitted three-index
@@ -948,6 +1004,18 @@ def solve_bse_df(mf, mol, nocc, numerics=None, qp='G0W0', probe=False,
 
     refuse_unconverged: as for the ISDF twin.
 
+    coeff_df: a three-index factor B[P, p, q], (pq|rs) = sum_P B_Ppq B_Prs, in
+    the orbitals of `mf`, used for W and the kernel in place of pyscf's
+    `with_df` (which `mf` then need not have). Only beside an explicit `qp`
+    array or False: the Casida GW route would read pyscf's own factor. Refused
+    for a mean field with an attached environment, whose dressing
+    (`get_density_fitting_coefficients`) it would bypass.
+    W_aux: the kernel's static W in the gauge of `coeff_df`, refused without it
+    (beside pyscf's factor the gauge is not the caller's to know: its aux
+    index may be rotated) and beside screen_at='qp', which builds its own.
+    one_body: as for the ISDF twin, beside an explicit `qp` array; refused with
+    `probe`, which here runs before the solve on the uncoupled action.
+
     Returns (omega, X, Y, info) with the ISDF twin's fields: eps / eps_mf /
     coeff_df / W_aux / min_eig_amb, length-gauge oscillator_strength,
     transition_dipole and exciton_descriptors per root, per-stage timings (the
@@ -964,10 +1032,42 @@ def solve_bse_df(mf, mol, nocc, numerics=None, qp='G0W0', probe=False,
     check_preconditioner(preconditioner)
     if progress is None:
         progress = getattr(mol, 'verbose', 0) > 0
-    if getattr(mf, 'with_df', None) is None:
+    explicit_qp = not (qp is None or qp is False or isinstance(qp, str))
+    if coeff_df is None and getattr(mf, 'with_df', None) is None:
         raise ValueError('solve_bse_df reads the mean field\'s own density '
-                         'fitting: build it with mf.density_fit(auxbasis=...) '
-                         'or use solve_bse_isdf, which fits for itself')
+                         'fitting: build it with mf.density_fit(auxbasis=...), '
+                         'hand a factor in as coeff_df, or use solve_bse_isdf, '
+                         'which fits for itself')
+    if coeff_df is not None:
+        if isinstance(qp, str) or str(self_consistency).lower() in ('evgw', 'ev'):
+            raise ValueError(f'coeff_df beside qp={qp!r}, self_consistency='
+                             f'{self_consistency!r}: the Casida GW route reads '
+                             "pyscf's own factor, so hand the diagonal in as a qp "
+                             'array (or False)')
+        if environment_of(mf).screens:
+            raise ValueError('coeff_df beside an attached environment: its '
+                             'dressing of the factor would be bypassed')
+        nmo = np.asarray(mf.mo_coeff).shape[-1]
+        if np.ndim(coeff_df) != 3 or np.shape(coeff_df)[1:] != (nmo, nmo):
+            raise ValueError(f'coeff_df has shape {np.shape(coeff_df)}; expected '
+                             f'(naux, {nmo}, {nmo}) in the orbitals of mf')
+    if W_aux is not None:
+        if coeff_df is None:
+            raise ValueError('W_aux without coeff_df: a W is only meaningful in '
+                             'the gauge of the factor it was built on, so hand '
+                             'that factor in beside it')
+        if screen_at == 'qp' or not explicit_qp:
+            raise ValueError(f'W_aux beside qp={qp!r}, screen_at={screen_at!r}, '
+                             'each of which builds its own W; hand an explicit '
+                             "qp array with screen_at='mean-field'")
+        naux = np.shape(coeff_df)[0]
+        if np.shape(W_aux) != (naux, naux):
+            raise ValueError(f'W_aux has shape {np.shape(W_aux)}; coeff_df has '
+                             f'naux = {naux}')
+    _check_one_body(one_body, qp, nocc, np.asarray(mf.mo_coeff).shape[-1])
+    if one_body is not None and probe and not tda:
+        raise NotImplementedError('probe with one_body: the DF route probes '
+                                  'before the solve, on the action without it')
     if np.asarray(mf.mo_coeff).ndim == 3:
         raise NotImplementedError('solve_bse_df is restricted-spin only, like '
                                   'the Casida GW route that feeds its diagonal')
@@ -991,10 +1091,15 @@ def solve_bse_df(mf, mol, nocc, numerics=None, qp='G0W0', probe=False,
     t0 = _begin('W')
     # One factor for W and the kernel, dressed by whatever is attached to mf;
     # the screening spectrum is the one mf carries (mean field, or shifted).
-    coeff = get_density_fitting_coefficients(mol, mf, representation='spatial')
-    W_aux = LinearResponseSolver(get_orbital_energies(mf, representation='spatial'),
-                                 coeff_df=coeff,
-                                 spin_mode='restricted').static_screening_aux(nocc)
+    coeff = (np.asarray(coeff_df, float) if coeff_df is not None else
+             get_density_fitting_coefficients(mol, mf, representation='spatial'))
+    if W_aux is None:
+        W_aux = LinearResponseSolver(get_orbital_energies(mf, representation='spatial'),
+                                     coeff_df=coeff,
+                                     spin_mode='restricted').static_screening_aux(nocc)
+    elif progress:
+        print(f'[bse-df {time.strftime("%H:%M:%S")}] static W handed in, not '
+              'rebuilt', flush=True)
     _end('W', t0)
 
     lr = LinearResponseSolver(eps, coeff_df=coeff, spin_mode='restricted')
@@ -1016,7 +1121,8 @@ def solve_bse_df(mf, mol, nocc, numerics=None, qp='G0W0', probe=False,
             lr, nocc, numerics=numerics, polarizability='BSE', W_aux=W_aux,
             stats=stats, spin=spin, timings=t,
             max_memory=_job_max_memory(mf),
-            tda=tda, tracked=tracked, refuse_unconverged=refuse_unconverged)
+            tda=tda, tracked=tracked, refuse_unconverged=refuse_unconverged,
+            one_body=one_body)
     except CasidaBreakdown as exc:
         # As on the ISDF twin: the breakdown's own measurement names an
         # unstable reference whether or not `probe` was asked for.
