@@ -534,31 +534,299 @@ def solve_qp_energy_scgw(mf, mol, nocc, ref_file=None, method='ISDF', grid_kind=
     return finish_qp_from_pade(mf, mol, pade_Z, pade_A, F, mu, E_gm,
                                 save_file=save_file, **kwargs)
 
-###### BSE wrapper functions below #######
+###### BSE@scGW #######
+#
+# scGW gives G(i w) and Sigma(i w), not orbitals plus one energy each, which is
+# what a BSE needs. So the converged Sigma is Pade-continued and folded into a
+# static Hermitian quasiparticle Hamiltonian H_qp in the saved (mean-field) MO
+# basis C0 (`scgw_qp_hamiltonian`), whose eigenpairs give the BSE its orbitals
+# and its diagonal; the kernel screens with W(i w = 0) of the converged G
+# (`save_W0`) or, for comparison, with the RPA W at the H_qp spectrum.
 
-def _scgw_h5_ready(path):
-    """True if `path` holds what BSE@scGW needs from a scGW run."""
+BSE_HQP_KINDS = ('diag', 'static', 'zrenorm', 'qsgw')
+BSE_PADE_MAX_ORDER = 24     # as in solve_qp_energy_scgw
+HQP_ETA = 1e-4              # Ha; Sigma(e) is read at e + i HQP_ETA (retarded side)
+HQP_TOL = 1e-7              # Ha; max |de| at which the diag / qsgw iterations stop
+HQP_MAX_CYCLE = 100
+HQP_MIXING = 0.5            # weight of the new iterate in the diag / qsgw iterations
+HQP_DERIV_STEP = 1e-3       # Ha; central-difference step for Sigma'(mu) ('zrenorm')
+
+
+def _scgw_h5_ready(path, method='ISDF'):
+    """True if `path` holds what BSE@scGW needs from a scGW run of `method`."""
     if not os.path.isfile(path):
         return False
+    need = ('W0_aux', 'F_mo', 'mu', 'mo_coeff', 'omega_points')
+    if method.upper() == 'ISDF':
+        need += ('isdf_D', 'isdf_X_ao')
     with h5py.File(path, 'r') as f:
         g = f.get('scgw')
-        return (g is not None and all(k in g for k in ('W0_aux', 'isdf_D', 'F_mo', 'mu'))
+        return (g is not None and all(k in g for k in need)
                 and any(k in g for k in ('sigma_mo', 'pade')))
 
 
-def solve_bse_scgw(mf, mol, nocc, save_file, auxbasis=None, factors=None, rerun=False, **scgw_kwargs):
+def _as_str(x):
+    return x.decode() if isinstance(x, bytes) else str(x)
+
+
+def scgw_sigma_pade(data, max_order=BSE_PADE_MAX_ORDER):
+    """(pade_Z, pade_A) of Sigma(z), z = mu + i w_n, from a loaded 'scgw' group:
+    a refit of sigma_mo when saved (as solve_qp_energy_scgw fits it), else the
+    saved Pade fit as is."""
+    mu, omega_points = float(data['mu']), data['omega_points']
+    if 'sigma_mo' in data:
+        return pade_fit_elementwise(mu + 1j * omega_points, data['sigma_mo'],
+                                    greedy=True, symmetric=True, max_order=max_order)
+    if 'pade' in data:
+        return unpack_pade(data['pade'], omega_points, mu)
+    raise ValueError("no 'sigma_mo' or 'pade' in the scGW data")
+
+
+def hermitian_sigma(pade_Z, pade_A, w, eta=0.0):
+    """Re[(Sigma + Sigma^T) / 2] at w + i eta, the Hermitian part of Sigma for
+    real orbitals. eta = 0 is exact inside the gap (no poles there); away from
+    it, give a small eta > 0 for the retarded limit."""
+    s = pade_eval_elementwise(w + 1j * eta, pade_Z, pade_A)
+    return np.real(0.5 * (s + s.T))
+
+
+def scgw_qp_hamiltonian(F, mu, pade_Z, pade_A, nocc, kind='diag', eta=HQP_ETA,
+                        tol=HQP_TOL, max_cycle=HQP_MAX_CYCLE, mixing=HQP_MIXING,
+                        deriv_step=HQP_DERIV_STEP, verbose=True):
+    """(e, U, info): a static H_qp from the converged scGW F and Sigma, in the
+    basis F and Sigma are in (the saved mean-field MOs), as eigenpairs H U = U e.
+
+    F is the converged h + 2J - K of the scGW density, so Sigma here is the
+    correlation part only (G = [(i w + mu) - F - Sigma]^-1).
+
+    kind:
+      'diag'    e_p = F_pp + Re Sigma_pp(e_p + i eta) per orbital, U = 1: the
+                diagonal QP equation, off-diagonal F and Sigma dropped (the
+                usual "QP energies from scGW, then a regular BSE"). Damped
+                fixed point from diag(F + Sigma(mu)); e is not re-sorted.
+      'static'  H = F + Re Sigma(mu).
+      'zrenorm' H = mu + S (F + Re Sigma(mu) - mu) S, S = (1 - Re Sigma'(mu))^-1/2:
+                the poles of G linearised around mu. U are orthonormal
+                eigenvectors (the Dyson amplitudes would be S U).
+      'qsgw'    H_ij = F_ij + 1/2 Re[Sigma_ij(e_i) + Sigma_ij(e_j)] in the
+                eigenbasis of H (mode A), iterated with mixing from 'static'.
+                Sigma stays the scGW one: only its static projection is made
+                self-consistent, unlike qsGW, which rebuilds Sigma each cycle.
+
+    info: 'cycles' and 'converged' for 'diag' / 'qsgw', 'Z_range' for 'zrenorm'.
+    """
+    kind = kind.lower()
+    if kind not in BSE_HQP_KINDS:
+        raise ValueError(f"kind={kind!r}; choose one of {BSE_HQP_KINDS}")
+    nmo = F.shape[0]
+    sig = lambda w, e=0.0: hermitian_sigma(pade_Z, pade_A, w, e)
+    info = {}
+    if kind == 'diag':
+        e = np.diag(F + sig(mu)).copy()
+        for it in range(max_cycle):
+            e_new = np.array([F[p, p] + sig(e[p], eta)[p, p] for p in range(nmo)])
+            de = np.max(np.abs(e_new - e))
+            e = (1 - mixing) * e + mixing * e_new
+            if de < tol:
+                break
+        info.update(cycles=it + 1, converged=bool(de < tol))
+        if np.any(np.argsort(e)[:nocc] >= nocc):
+            print('WARNING [diag]: the QP energies reorder occupied and virtual orbitals')
+        U = np.eye(nmo)
+    elif kind == 'qsgw':
+        e, U = np.linalg.eigh(F + sig(mu))
+        for it in range(max_cycle):
+            # Sig[i, j] = Sigma_ij(e_j) in the current eigenbasis
+            Sig = np.empty((nmo, nmo))
+            for j in range(nmo):
+                Sig[:, j] = U.T @ sig(e[j], eta) @ U[:, j]
+            H_new = U @ (U.T @ F @ U + 0.5 * (Sig + Sig.T)) @ U.T
+            H = (1 - mixing) * (U @ np.diag(e) @ U.T) + mixing * H_new
+            e_new, U = np.linalg.eigh(0.5 * (H + H.T))
+            de = np.max(np.abs(e_new - e))
+            e = e_new
+            if de < tol:
+                break
+        info.update(cycles=it + 1, converged=bool(de < tol))
+    else:
+        S_mu = sig(mu)
+        if kind == 'static':
+            H = F + S_mu
+        else:
+            dS = (sig(mu + deriv_step) - sig(mu - deriv_step)) / (2 * deriv_step)
+            m, V = np.linalg.eigh(np.eye(nmo) - dS)       # Z^-1
+            if m.min() <= 0:
+                raise RuntimeError(f"1 - Sigma'(mu) has eigenvalue {m.min():.3e} <= 0")
+            info['Z_range'] = (1 / m.max(), 1 / m.min())
+            S = (V / np.sqrt(m)) @ V.T
+            H = mu * np.eye(nmo) + S @ (F + S_mu - mu * np.eye(nmo)) @ S
+        e, U = np.linalg.eigh(0.5 * (H + H.T))
+    if 'converged' in info and not info['converged']:
+        print(f'WARNING [{kind}]: H_qp not converged in {max_cycle} cycles (max |de| = {de:.1e})')
+    if not e[nocc - 1] < mu < e[nocc]:
+        print(f'WARNING [{kind}]: mu = {mu:.4f} not between e_HOMO = {e[nocc - 1]:.4f} '
+              f'and e_LUMO = {e[nocc]:.4f}')
+    if verbose:
+        extra = (f", {info['cycles']} cycles" if 'cycles' in info else
+                 f", Z in [{info['Z_range'][0]:.3f}, {info['Z_range'][1]:.3f}]" if 'Z_range' in info else '')
+        print(f'[H_qp {kind}] e_HOMO = {e[nocc - 1] * 27.211386245988:.4f} eV, '
+              f'e_LUMO = {e[nocc] * 27.211386245988:.4f} eV{extra}')
+    return e, U, info
+
+
+def _one_body_blocks(e, U, nocc):
+    """H_qp = U diag(e) U^T back in the C0 basis, split for `with_one_body`:
+    (diag(H), ((o, H_oo - diag), (v, H_vv - diag)), max |H_ov|). The occupied-
+    virtual block cannot enter A as a one-body term and is dropped."""
+    H = U @ np.diag(e) @ U.T
+    H = 0.5 * (H + H.T)
+    d = np.diag(H).copy()
+    o, v = slice(0, nocc), slice(nocc, len(e))
+    blocks = ((np.arange(nocc), H[o, o] - np.diag(d[o])),
+              (np.arange(len(e) - nocc), H[v, v] - np.diag(d[v])))
+    return d, blocks, float(np.abs(H[o, v]).max())
+
+
+def _block_eigenbasis(e, U, nocc):
+    """(e_b, U_b): H_qp diagonalised within the occupied and the virtual block
+    separately (no occupied-virtual mixing), the orbital form of the one-body
+    route."""
+    H = U @ np.diag(e) @ U.T
+    H = 0.5 * (H + H.T)
+    o, v = slice(0, nocc), slice(nocc, len(e))
+    e_o, U_o = np.linalg.eigh(H[o, o])
+    e_v, U_v = np.linalg.eigh(H[v, v])
+    U_b = np.zeros_like(U)
+    U_b[o, o], U_b[v, v] = U_o, U_v
+    return np.concatenate([e_o, e_v]), U_b
+
+
+def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, factors=None,
+                   hqp='diag', kernel='scgw', orbitals='rotate', numerics=None,
+                   spin='singlet', tda=False, rerun=False, verbose=True, **scgw_kwargs):
+    """BSE on top of scGW through a static quasiparticle Hamiltonian.
+
+    1. scGW: reuses save_file + '.h5' when it holds what is needed
+       (`_scgw_h5_ready`), else runs `solve_qp_energy_scgw` with save_sigma,
+       save_W0 and save_pade (scgw_kwargs go to it, e.g. grid_accuracy, eta).
+    2. H_qp from the converged F and Pade-continued Sigma
+       (`scgw_qp_hamiltonian`, kind `hqp`), eigenpairs (e, U) in the saved
+       MO basis C0.
+    3. The BSE (`solve_casida_davidson`, static kernel), in
+       orbitals='rotate'   the eigenvectors of H_qp, C' = C0 U, diagonal e; or
+       orbitals='one-body' the saved MOs C0, diagonal diag(H_qp) and its
+                           occupied-occupied / virtual-virtual blocks as a
+                           one-body term in A (`with_one_body`); the occupied-
+                           virtual block is dropped. Same roots as rotating
+                           within the two blocks. Equal to 'rotate' for 'diag'.
+       kernel='scgw' screens with W(i w = 0) of the converged G (W0_aux);
+       kernel='rpa' with the static RPA W at the H_qp spectrum and orbitals
+       (within the occupied and virtual blocks for 'one-body').
+
+    method: 'ISDF', the separable factors of the scGW run (isdf_D, isdf_X_ao
+        from the .h5, the gauge of W0_aux). mf, mol and nocc must be those of
+        the scGW run (closed shell, no frozen core).
+    factors: precomputed `separable_factors`, only used when scGW runs.
+    numerics: the BSE's `Numerics` (nroots, conv_tol, ...); None for defaults.
+
+    Returns (omega, X, Y, info), omega in Hartree, X and Y (nocc * nvir, nroots)
+    in the orbitals info['mo_coeff']. info: 'eps' (the diagonal used), 'e_qp'
+    and 'U' (eigenpairs of H_qp in C0), 'mo_coeff', 'gap' (QP gap, Ha),
+    'W_aux', 'oscillator_strength', 'transition_dipole', 'davidson_flags',
+    'max_H_ov' (for 'one-body'), 'hqp_info', 'hqp', 'kernel', 'orbitals',
+    'method', 'h5_file'.
+    """
+    # Lazy: the BSE stack is only needed here, and scgw stays light to import.
+    from src.SingleReference.BSE.solve import isdf_bse_factors, oscillator_strengths
+    from src.SingleReference.LinearResponse.davidson import (davidson_flags,
+                                                             solve_casida_davidson)
+    from src.SingleReference.LinearResponse.linear_response import LinearResponseSolver
+
+    method, kernel, orbitals = method.upper(), kernel.lower(), orbitals.lower()
+    if method != 'ISDF':
+        raise NotImplementedError(f'method={method!r}: only ISDF so far')
+    if kernel not in ('scgw', 'rpa'):
+        raise ValueError(f"kernel={kernel!r}; choose 'scgw' or 'rpa'")
+    if orbitals not in ('rotate', 'one-body'):
+        raise ValueError(f"orbitals={orbitals!r}; choose 'rotate' or 'one-body'")
+    if str(hqp).lower() not in BSE_HQP_KINDS:
+        raise ValueError(f"hqp={hqp!r}; choose one of {BSE_HQP_KINDS}")
+
+    # --- 1. scGW, run or reused ---
     save_file = save_file[:-3] if save_file.endswith('.h5') else save_file
     h5_file = save_file + '.h5'
-    if rerun or not _scgw_h5_ready(h5_file):
-        solve_qp_energy_scgw(mf, mol, nocc, method='ISDF', factors=factors, auxbasis=auxbasis,
+    if rerun or not _scgw_h5_ready(h5_file, method):
+        solve_qp_energy_scgw(mf, mol, nocc, method=method, factors=factors, auxbasis=auxbasis,
                              save_file=save_file, save_sigma=True, save_W0=True, save_pade=True,
                              **{'eta': 5e-3, 'analysis': 'separate', **scgw_kwargs})
+    elif verbose:
+        print(f'Reusing {h5_file} (rerun=True redoes scGW)')
+
+    data = lib.chkfile.load(h5_file, 'scgw')
+    saved_method = _as_str(data['method']).upper()
+    if saved_method != method:
+        raise ValueError(f'{h5_file} is a {saved_method} run, not {method}')
+    C0, F_mo, mu, W0_aux = data['mo_coeff'], data['F_mo'], float(data['mu']), data['W0_aux']
+    if C0.shape != np.asarray(mf.mo_coeff).shape:
+        raise ValueError(f'saved mo_coeff {C0.shape} does not match the mean field '
+                         f'{np.asarray(mf.mo_coeff).shape}')
+    if int(data.get('nocc', nocc)) != nocc or int(data.get('frozen_core', 0)) != 0:
+        raise ValueError(f'{h5_file} has another nocc / frozen-core setup')
+    D, X_ao = data['isdf_D'], data['isdf_X_ao']
+    naux = D.shape[1]
+    if W0_aux.shape != (naux, naux):
+        raise ValueError(f'W0_aux {W0_aux.shape} does not match naux = {naux}')
+
+    # The kernel's orbital-dependent input in the orbitals C0 @ U_x. coords
+    # (factors[3]) are only read by MPI-sliced factors, so None serially.
+    def kernel_factor(U_x):
+        C_x = C0 @ U_x
+        return (X_ao @ C_x, D, X_ao, None)
+
+    def rpa_W(e_s, U_s):
+        """Static RPA W in the aux gauge, screened at (C0 U_s, e_s)."""
+        mf_s = mf.copy()
+        mf_s.mo_coeff, mf_s.mo_energy = C0 @ U_s, np.asarray(e_s, float)
+        return isdf_bse_factors(mf_s, mol, nocc, factors=kernel_factor(U_s),
+                                numerics=numerics)[2]
+
+    # --- 2. H_qp ---
+    pade_Z, pade_A = scgw_sigma_pade(data)
+    e_qp, U, hqp_info = scgw_qp_hamiltonian(F_mo, mu, pade_Z, pade_A, nocc, kind=hqp,
+                                            verbose=verbose)
+
+    # --- 3. orbitals, diagonal, one-body term, W ---
+    nmo = len(e_qp)
+    max_H_ov, one_body = None, None
+    if orbitals == 'rotate' or str(hqp).lower() == 'diag':
+        U_x, eps = U, e_qp
+        e_s, U_s = e_qp, U
+        gap = e_qp[nocc:].min() - e_qp[:nocc].max()
     else:
-        print(f"Reusing {h5_file} (rerun=True redoes scGW)")
-    # ... then: load, build H_qp, solve_bse_isdf (see run_test_bse_exp.py)
+        eps, one_body, max_H_ov = _one_body_blocks(e_qp, U, nocc)
+        U_x = np.eye(nmo)
+        e_s, U_s = _block_eigenbasis(e_qp, U, nocc)
+        gap = e_s[nocc:].min() - e_s[:nocc].max()
+        if verbose:
+            print(f'[one-body] max |H_qp[occ, virt]| = {max_H_ov * 27.211386245988:.4f} eV, dropped')
+    W_aux = W0_aux if kernel == 'scgw' else rpa_W(e_s, U_s)
 
+    mf_x = mf.copy()
+    mf_x.mo_coeff, mf_x.mo_energy = C0 @ U_x, np.asarray(eps, float)
+    timings = {}
+    lr = LinearResponseSolver(np.asarray(eps, float), spin_mode='restricted')
+    omega, X, Y = solve_casida_davidson(lr, nocc, numerics=numerics, polarizability='BSE',
+                                        W_aux=W_aux, isdf_factors=kernel_factor(U_x),
+                                        spin=spin, tda=tda, one_body=one_body,
+                                        timings=timings)
+    flags = davidson_flags(timings)
+    if flags:
+        print(f'WARNING [BSE@scGW {hqp}]: Davidson flags {flags}')
+    f_osc, trans_dip = oscillator_strengths(mf_x, mol, nocc, omega, X, Y)
 
-
-
-
-# Maybe add factors to non_kwargs but optional argument
+    info = dict(eps=np.asarray(eps, float), e_qp=e_qp, U=U, mo_coeff=mf_x.mo_coeff,
+                gap=float(gap), W_aux=W_aux, oscillator_strength=f_osc,
+                transition_dipole=trans_dip, davidson_flags=flags, max_H_ov=max_H_ov,
+                hqp_info=hqp_info, hqp=str(hqp).lower(), kernel=kernel, orbitals=orbitals,
+                method=method, h5_file=h5_file, timings=timings)
+    return omega, X, Y, info
