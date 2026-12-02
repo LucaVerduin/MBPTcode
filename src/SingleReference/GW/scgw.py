@@ -703,7 +703,8 @@ def _block_eigenbasis(e, U, nocc):
 
 def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, factors=None,
                    hqp='diag', kernel='scgw', orbitals='rotate', numerics=None,
-                   spin='singlet', tda=False, rerun=False, verbose=True, **scgw_kwargs):
+                   spin='singlet', tda=False, probe=False, rerun=False, verbose=True,
+                   **scgw_kwargs):
     """BSE on top of scGW through a static quasiparticle Hamiltonian.
 
     1. scGW: reuses save_file + '.h5' when it holds what is needed
@@ -712,7 +713,8 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
     2. H_qp from the converged F and Pade-continued Sigma
        (`scgw_qp_hamiltonian`, kind `hqp`), eigenpairs (e, U) in the saved
        MO basis C0.
-    3. The BSE (`solve_casida_davidson`, static kernel), in
+    3. The BSE through the package's own Davidson driver (`solve_bse`,
+       integrals='isdf' or 'df', static kernel) on these inputs, in
        orbitals='rotate'   the eigenvectors of H_qp, C' = C0 U, diagonal e; or
        orbitals='one-body' the saved MOs C0, diagonal diag(H_qp) and its
                            occupied-occupied / virtual-virtual blocks as a
@@ -721,7 +723,8 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
                            within the two blocks. Equal to 'rotate' for 'diag'.
        kernel='scgw' screens with W(i w = 0) of the converged G (W0_aux);
        kernel='rpa' with the static RPA W at the H_qp spectrum and orbitals
-       (within the occupied and virtual blocks for 'one-body').
+       (the driver's screen_at='qp'; for 'one-body' built here in the
+       eigenbasis of the occupied and virtual blocks and handed in).
 
     method: 'ISDF', the separable factors of the scGW run (isdf_D, isdf_X_ao
         from the .h5, the gauge of W0_aux), or 'RI', the RI tensor of
@@ -732,20 +735,21 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
         for 'ISDF' only used when scGW runs and builds its factors.
     factors: precomputed `separable_factors`, only used when ISDF scGW runs.
     numerics: the BSE's `Numerics` (nroots, conv_tol, ...); None for defaults.
+    probe: the driver's (A - B) stability check; False by default. The DF
+        route refuses it beside 'one-body' (it probes before the solve).
 
     Returns (omega, X, Y, info), omega in Hartree, X and Y (nocc * nvir, nroots)
-    in the orbitals info['mo_coeff']. info: 'eps' (the diagonal used), 'e_qp'
-    and 'U' (eigenpairs of H_qp in C0), 'mo_coeff', 'gap' (QP gap, Ha),
-    'W_aux', 'oscillator_strength', 'transition_dipole', 'davidson_flags',
-    'max_H_ov' (for 'one-body'), 'hqp_info', 'hqp', 'kernel', 'orbitals',
-    'method', 'h5_file'.
+    in the orbitals info['mo_coeff']. info is the driver's (`solve_bse`: 'eps',
+    the diagonal used, 'W_aux', 'oscillator_strength', 'transition_dipole',
+    'exciton_descriptors', 'davidson_flags', 'min_eig_amb', 'timings', ...)
+    plus 'e_qp' and 'U' (eigenpairs of H_qp in C0), 'mo_coeff', 'gap' (QP gap,
+    Ha), 'max_H_ov' (for 'one-body'), 'hqp_info', 'hqp', 'kernel',
+    'orbitals', 'method', 'h5_file'.
     """
     # Lazy: the BSE stack is only needed here, and scgw stays light to import.
-    from src.SingleReference.BSE.solve import isdf_bse_factors, oscillator_strengths
-    from src.SingleReference.LinearResponse.davidson import (davidson_flags,
-                                                             solve_casida_davidson)
-    from src.SingleReference.LinearResponse.linear_response import (
-        LinearResponseSolver, static_screened_coulomb_aux)
+    from src.Base.numerics.constants import SEPARABLE_AUX_GAUGE
+    from src.SingleReference.BSE.solve import isdf_bse_factors, solve_bse
+    from src.SingleReference.LinearResponse.linear_response import static_screened_coulomb_aux
 
     method, kernel, orbitals = method.upper(), kernel.lower(), orbitals.lower()
     if method not in ('ISDF', 'RI'):
@@ -827,32 +831,35 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
         gap = e_s[nocc:].min() - e_s[:nocc].max()
         if verbose:
             print(f'[one-body] max |H_qp[occ, virt]| = {max_H_ov * 27.211386245988:.4f} eV, dropped')
-    W_aux = W0_aux if kernel == 'scgw' else rpa_W(e_s, U_s)
+    # The kernel's W: handed in for 'scgw' (and for 'rpa' beside 'one-body',
+    # whose screening orbitals the driver cannot express), else the driver's
+    # own RPA W at the diagonal, screen_at='qp', in the orbitals it is given.
+    if kernel == 'scgw':
+        w_route = dict(W_aux=W0_aux)
+    elif one_body is None:
+        w_route = dict(screen_at='qp')
+    else:
+        w_route = dict(W_aux=rpa_W(e_s, U_s))
+    # The factor W is in the gauge of: ISDF factors (declared separable beside
+    # a W) or the RI tensor as the DF route's coeff_df.
+    if method == 'ISDF':
+        route = dict(integrals='isdf', factors=kernel_factor(U_x))
+        if 'W_aux' in w_route:
+            route['W_aux_gauge'] = SEPARABLE_AUX_GAUGE
+    else:
+        route = dict(integrals='df', coeff_df=kernel_factor(U_x))
+    if one_body is not None:
+        route['one_body'] = one_body
 
     mf_x = mf.copy()
     mf_x.mo_coeff, mf_x.mo_energy = C0 @ U_x, np.asarray(eps, float)
-    timings = {}
-    # ISDF: the separable block action; RI: the DF block action on B'
-    # (isdf_factors=None), each with W_aux in its own gauge.
-    if method == 'ISDF':
-        lr = LinearResponseSolver(np.asarray(eps, float), spin_mode='restricted')
-        isdf_x = kernel_factor(U_x)
-    else:
-        lr = LinearResponseSolver(np.asarray(eps, float), coeff_df=kernel_factor(U_x),
-                                  spin_mode='restricted')
-        isdf_x = None
-    omega, X, Y = solve_casida_davidson(lr, nocc, numerics=numerics, polarizability='BSE',
-                                        W_aux=W_aux, isdf_factors=isdf_x,
-                                        spin=spin, tda=tda, one_body=one_body,
-                                        timings=timings)
-    flags = davidson_flags(timings)
-    if flags:
-        print(f'WARNING [BSE@scGW {hqp}]: Davidson flags {flags}')
-    f_osc, trans_dip = oscillator_strengths(mf_x, mol, nocc, omega, X, Y)
+    omega, X, Y, info = solve_bse(mf_x, mol, nocc, numerics=numerics, qp=np.asarray(eps, float),
+                                  spin=spin, tda=tda, probe=probe, progress=False,
+                                  **w_route, **route)
+    if info.get('davidson_flags'):
+        print(f'WARNING [BSE@scGW {hqp}]: Davidson flags {info["davidson_flags"]}')
 
-    info = dict(eps=np.asarray(eps, float), e_qp=e_qp, U=U, mo_coeff=mf_x.mo_coeff,
-                gap=float(gap), W_aux=W_aux, oscillator_strength=f_osc,
-                transition_dipole=trans_dip, davidson_flags=flags, max_H_ov=max_H_ov,
+    info.update(e_qp=e_qp, U=U, mo_coeff=mf_x.mo_coeff, gap=float(gap), max_H_ov=max_H_ov,
                 hqp_info=hqp_info, hqp=str(hqp).lower(), kernel=kernel, orbitals=orbitals,
-                method=method, h5_file=h5_file, timings=timings)
+                method=method, h5_file=h5_file)
     return omega, X, Y, info
