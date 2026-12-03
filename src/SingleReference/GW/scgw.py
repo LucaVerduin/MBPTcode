@@ -640,7 +640,9 @@ def scgw_qp_hamiltonian(F, mu, pade_Z, pade_A, nocc, kind='diag', eta=HQP_ETA,
             Sig = np.empty((nmo, nmo))
             for j in range(nmo):
                 Sig[:, j] = U.T @ sig(e[j], eta) @ U[:, j]
-            H_new = U @ (U.T @ F @ U + 0.5 * (Sig + Sig.T)) @ U.T
+            # mode A, ½[Σ_ij(e_i) + Σ_ij(e_j)], back in the C0 basis F is in
+            # (F needs no round trip: U (U^T F U) U^T = F for orthogonal U)
+            H_new = F + U @ (0.5 * (Sig + Sig.T)) @ U.T
             H = (1 - mixing) * (U @ np.diag(e) @ U.T) + mixing * H_new
             e_new, U = np.linalg.eigh(0.5 * (H + H.T))
             de = np.max(np.abs(e_new - e))
