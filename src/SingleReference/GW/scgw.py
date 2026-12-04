@@ -627,6 +627,14 @@ def scgw_qp_hamiltonian(F, mu, pade_Z, pade_A, nocc, kind='diag', eta=HQP_ETA,
                 self-consistent, unlike qsGW, which rebuilds Sigma each cycle.
 
     info: 'cycles' and 'converged' for 'diag' / 'qsgw', 'Z_range' for 'zrenorm'.
+
+    'diag' and 'qsgw' read Sigma at every orbital energy, deep core and high
+    virtual levels included, at only eta above the real axis. Where such an
+    energy lies near a pole of Sigma (a satellite), Re Sigma is large and
+    steep there, and the iteration can oscillate or stop unconverged; that is
+    warned about and recorded as info['converged'] = False, not raised.
+    'static' and 'zrenorm' only read Sigma at mu, inside the gap, and are
+    not affected.
     """
     kind = kind.lower()
     if kind not in BSE_HQP_KINDS:
