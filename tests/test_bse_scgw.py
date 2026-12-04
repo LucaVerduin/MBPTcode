@@ -28,9 +28,10 @@ import numpy as np
 import pytest
 from pyscf import gto, scf
 
-import src.SingleReference.GW.scgw as scgw
+import src.SingleReference.BSE.scgw as bse_scgw
 from src.Base.numerics.numerics import Numerics
-from src.SingleReference.GW.scgw import solve_bse_scgw, solve_qp_energy_scgw
+from src.SingleReference.BSE.scgw import solve_bse_scgw
+from src.SingleReference.GW.scgw import solve_qp_energy_scgw
 from src.SingleReference.GW.space_time import separable_factors
 from tests.isdf_test_grid import g1
 from tests.molecules import WATER
@@ -118,7 +119,7 @@ def test_diag_one_body_is_diag_rotate(water):
 def test_a_second_call_reuses_the_file(water, method, monkeypatch):
     def no_rerun(*a, **k):
         raise AssertionError('scGW reran although the .h5 holds what the BSE needs')
-    monkeypatch.setattr(scgw, 'solve_qp_energy_scgw', no_rerun)
+    monkeypatch.setattr(bse_scgw, 'solve_qp_energy_scgw', no_rerun)
     again = _bse(water, method, hqp='diag')
     assert_same(again[0], water['first'][method][0], quantity='root',
                 label=f'{method} reused')

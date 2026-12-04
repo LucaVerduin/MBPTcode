@@ -8,5 +8,7 @@ exactly on downfolding.
 
 solve.py is the static BSE@GW: the front end `solve_bse` and its drivers,
 on the Casida eigensolvers of LinearResponse/ (casida.py, dense; davidson.py,
-matrix-free). quasi_boson_bse.py is the dense quasi-boson route.
+matrix-free). quasi_boson_bse.py is the dense quasi-boson route. scgw.py
+runs that static BSE on top of a converged scGW run (`solve_bse_scgw`),
+through the quasiparticle Hamiltonian GW/scgw.py builds from it.
 """
