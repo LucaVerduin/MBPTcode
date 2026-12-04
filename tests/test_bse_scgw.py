@@ -13,8 +13,10 @@ F and Pade-continued Sigma into a static H_qp and solves the BSE through
   - 'one-body' differs from 'rotate' only by the occupied-virtual mixing it
     drops, and 'diag' has no off-diagonal part, so the two coincide there;
   - a second call reuses the .h5 instead of rerunning scGW, with the same
-    roots and its saved Pade fit, and a file of the other method or another
-    geometry, or a bad option, is refused;
+    roots and its saved Pade fit; a file of the other method is refused,
+    not run over, as is one of another basis (even of the same size) or
+    geometry, or a bad option; a file lacking what the BSE needs is warned
+    about before scGW reruns over it;
   - on reuse, a setting that changes the BSE (beta, the ISDF factors) is
     warned about, one that does not (eta) only noted, and a file from before
     settings were recorded is reused without either.
@@ -180,11 +182,39 @@ def test_kernel_and_info(water):
     assert len(info['oscillator_strength']) == NUM.bse.nroots
 
 
-def test_a_file_of_the_other_method_is_refused(water):
+@pytest.mark.parametrize('saved, asked', [('ISDF', 'RI'), ('RI', 'ISDF')])
+def test_a_file_of_the_other_method_is_refused_not_overwritten(water, saved, asked,
+                                                                 monkeypatch, capsys):
+    # an RI file lacks the ISDF factors, so asking it for ISDF used to rerun
+    # scGW over it; either way round it is now refused before anything runs
+    def no_rerun(*a, **k):
+        raise AssertionError('scGW reran over a file of the other method')
+    monkeypatch.setattr(bse_scgw, 'solve_qp_energy_scgw', no_rerun)
     w = water
-    with pytest.raises(ValueError, match='ISDF run, not RI'):
-        solve_bse_scgw(w['mf'], w['mol'], w['nocc'], w['files']['ISDF'], method='RI',
+    with pytest.raises(ValueError, match=f'{saved} run, not {asked}; refusing to overwrite'):
+        solve_bse_scgw(w['mf'], w['mol'], w['nocc'], w['files'][saved], method=asked,
                        auxbasis=AUX, numerics=NUM, verbose=False)
+    assert 'WARNING' in capsys.readouterr().out
+
+
+def test_a_file_lacking_what_the_bse_needs_is_warned_about_before_rerunning(
+        water, monkeypatch, capsys, tmp_path):
+    class Reran(Exception):
+        pass
+
+    def rerun(*a, **k):
+        raise Reran
+    monkeypatch.setattr(bse_scgw, 'solve_qp_energy_scgw', rerun)
+    partial = str(tmp_path / 'no_W0_RI')
+    shutil.copy(water['files']['RI'] + '.h5', partial + '.h5')
+    with h5py.File(partial + '.h5', 'a') as f:
+        del f['scgw/W0_aux']
+    w = water
+    with pytest.raises(Reran):
+        solve_bse_scgw(w['mf'], w['mol'], w['nocc'], partial, method='RI',
+                       auxbasis=AUX, numerics=NUM, verbose=False)
+    out = capsys.readouterr().out
+    assert 'WARNING' in out and 'W0_aux' in out
 
 
 def test_a_file_of_another_geometry_is_refused(water):

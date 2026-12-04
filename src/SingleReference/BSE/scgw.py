@@ -29,17 +29,26 @@ from src.SingleReference.GW.scgw import (BSE_HQP_KINDS, SCGW_OTHER_SETTINGS,
 from src.SingleReference.LinearResponse.linear_response import static_screened_coulomb_aux
 
 
-def _scgw_h5_ready(path, method='ISDF'):
-    """True if `path` holds what BSE@scGW needs from a scGW run of `method`."""
+def _scgw_h5_state(path, method='ISDF'):
+    """(saved_method, missing) of `path` for BSE@scGW on a scGW run of
+    `method`: the method its 'scgw' group records, upper case, and the list
+    of what BSE@scGW needs that the group lacks (empty: ready to reuse).
+    (None, None) without a file or an 'scgw' group; saved_method is None for
+    a group that records no method."""
     if not os.path.isfile(path):
-        return False
+        return None, None
     need = ('W0_aux', 'F_mo', 'mu', 'mo_coeff', 'omega_points')
     if method.upper() == 'ISDF':
         need += ('isdf_D', 'isdf_X_ao')
     with h5py.File(path, 'r') as f:
         g = f.get('scgw')
-        return (g is not None and all(k in g for k in need)
-                and any(k in g for k in ('sigma_mo', 'pade')))
+        if g is None:
+            return None, None
+        saved = h5_str(g['method'][()]).upper() if 'method' in g else None
+        missing = [k for k in need if k not in g]
+        if not any(k in g for k in ('sigma_mo', 'pade')):
+            missing.append('sigma_mo or pade')
+    return saved, missing
 
 
 # What solve_bse_scgw hands solve_qp_energy_scgw unless scgw_kwargs says otherwise.
@@ -173,10 +182,14 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
     """BSE on top of scGW through a static quasiparticle Hamiltonian.
 
     1. scGW: reuses save_file + '.h5' when it holds what is needed
-       (`_scgw_h5_ready`), else runs `solve_qp_energy_scgw` with save_sigma,
-       save_W0 and save_pade (scgw_kwargs go to it, e.g. grid_accuracy, eta).
-       A reused file's recorded settings are compared with these
-       (`report_scgw_reuse`): differences are printed, never refused.
+       (`_scgw_h5_state`), else runs `solve_qp_energy_scgw` with save_sigma,
+       save_W0 and save_pade (scgw_kwargs go to it, e.g. grid_accuracy, eta),
+       which replaces the file's scGW results; a file that lacks something
+       is warned about first. A file holding a run of the other method is
+       refused, not replaced, unless rerun=True. A reused file's molecule
+       must be `mol` (`check_same_molecule`), and its recorded settings are
+       compared with these (`report_scgw_reuse`): differences are printed,
+       never refused.
     2. H_qp from the converged F and Pade-continued Sigma
        (`scgw_qp_hamiltonian`, kind `hqp`), eigenpairs (e, U) in the saved
        MO basis C0. The saved Pade fit is used when it was made with
@@ -233,17 +246,29 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
     save_file = save_file[:-3] if save_file.endswith('.h5') else save_file
     h5_file = save_file + '.h5'
     scgw_kwargs = {**BSE_SCGW_DEFAULTS, **scgw_kwargs}
-    if rerun or not _scgw_h5_ready(h5_file, method):
+    saved_method, missing = _scgw_h5_state(h5_file, method)
+    if saved_method not in (None, method) and not rerun:
+        # a run of the other method is never replaced unasked: scGW can take hours
+        print(f'WARNING: {h5_file} holds a {saved_method} scGW run, but '
+              f'method={method!r} was asked for')
+        raise ValueError(f'{h5_file} is a {saved_method} run, not {method}; refusing to '
+                         f'overwrite it. Ask for method={saved_method!r}, give another '
+                         'save_file, or pass rerun=True to replace it')
+    if rerun or missing is None or missing:
+        if missing and not rerun:
+            print(f'WARNING: {h5_file} lacks {", ".join(missing)} for BSE@scGW; running '
+                  'scGW again, which replaces the scGW results in it')
         solve_qp_energy_scgw(mf, mol, nocc, method=method, factors=factors, auxbasis=auxbasis,
                              save_file=save_file, save_sigma=True, save_W0=True, save_pade=True,
                              **scgw_kwargs)
     else:
+        # the molecule first: the settings report is about this run's mf
+        check_same_molecule(h5_file, mol)
         report_scgw_reuse(h5_file, mf, nocc, method,
                           dict(scgw_kwargs, auxbasis=auxbasis, factors=factors), verbose)
 
     data = load_scgw(h5_file, ('method', 'mo_coeff', 'F_mo', 'mu', 'W0_aux', 'nocc',
                                 'frozen_core', 'auxbasis', 'isdf_D', 'isdf_X_ao'))
-    check_same_molecule(h5_file, mol)
     saved_method = h5_str(data['method']).upper()
     if saved_method != method:
         raise ValueError(f'{h5_file} is a {saved_method} run, not {method}')
