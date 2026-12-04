@@ -13,10 +13,17 @@ F and Pade-continued Sigma into a static H_qp and solves the BSE through
   - 'one-body' differs from 'rotate' only by the occupied-virtual mixing it
     drops, and 'diag' has no off-diagonal part, so the two coincide there;
   - a second call reuses the .h5 instead of rerunning scGW, with the same
-    roots, and a file of the other method or a bad option is refused.
+    roots and its saved Pade fit, and a file of the other method or a bad
+    option is refused;
+  - on reuse, a setting that changes the BSE (beta, the ISDF factors) is
+    warned about, one that does not (eta) only noted, and a file from before
+    settings were recorded is reused without either.
 
 Slow tier: two scGW cycles take about a minute on a workstation.
 """
+import shutil
+
+import h5py
 import numpy as np
 import pytest
 from pyscf import gto, scf
@@ -115,6 +122,48 @@ def test_a_second_call_reuses_the_file(water, method, monkeypatch):
     again = _bse(water, method, hqp='diag')
     assert_same(again[0], water['first'][method][0], quantity='root',
                 label=f'{method} reused')
+    assert again[3]['sigma_pade'] == 'saved'
+
+
+def _reuse_output(w, capsys, method='ISDF', file=None, **kw):
+    capsys.readouterr()
+    solve_bse_scgw(w['mf'], w['mol'], w['nocc'], file or w['files'][method], method=method,
+                   auxbasis=AUX, numerics=NUM, verbose=True, **kw)
+    return capsys.readouterr().out
+
+
+def test_reuse_with_the_same_settings_is_quiet(water, capsys):
+    out = _reuse_output(water, capsys)
+    assert 'saved scGW settings' in out
+    assert 'WARNING' not in out and 'note:' not in out
+
+
+def test_reuse_notes_a_real_axis_setting(water, capsys):
+    out = _reuse_output(water, capsys, eta=1e-2)
+    assert 'note: eta' in out and 'WARNING' not in out
+
+
+def test_reuse_warns_about_a_setting_the_bse_reads(water, capsys):
+    out = _reuse_output(water, capsys, method='RI', beta=50.0)
+    assert 'WARNING' in out and 'beta' in out
+
+
+def test_reuse_warns_about_other_factors(water, capsys):
+    X_mo, D, X_ao, coords = separable_factors(water['mf'], water['mol'], auxbasis=AUX,
+                                              counts=g1(water['mol']))
+    assert 'WARNING' not in _reuse_output(water, capsys, factors=(X_mo, D, X_ao, coords))
+    out = _reuse_output(water, capsys, factors=(X_mo, 2 * D, X_ao, coords))
+    assert 'WARNING' in out and 'factors' in out
+
+
+def test_a_file_without_settings_is_reused(water, capsys, tmp_path):
+    old = str(tmp_path / 'old_RI')
+    shutil.copy(water['files']['RI'] + '.h5', old + '.h5')
+    with h5py.File(old + '.h5', 'a') as f:
+        del f['scgw/settings'], f['scgw/pade_settings']
+    out = _reuse_output(water, capsys, method='RI', file=old)
+    assert 'not recorded' in out and 'WARNING' not in out
+    assert 'Refitting Sigma' in out         # the fit records no settings either
 
 
 def test_kernel_and_info(water):

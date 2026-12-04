@@ -103,6 +103,58 @@ def unpack_G(x, G_shape):
     """Inverse of `pack_G`; a view of x."""
     return x.view(np.complex128).reshape(G_shape)
 
+def ir_grid_parameters(eps, nocc, beta=None, omega_max=None):
+    """(beta, omega_max) of the IR grids for mean-field energies `eps`, each
+    derived from them unless given."""
+    occ, virt = get_occ_virt_indices(eps, nocc)
+    mu = 0.5 * (eps[nocc - 1] + eps[nocc])
+    # omega_max must cover G, W and Sigma = G*W at once, so it is the sum of
+    # the largest orbital energy (from mu) and the largest transition, padded.
+    dG = np.abs(eps - mu)
+    e_max = eps[virt].max() - eps[occ].min()
+    omega_max = omega_max or 3.0 * (dG.max() + e_max)
+
+    # beta must be large enough that the gap is effectively at T = 0, but
+    # not larger: Lambda = beta * omega_max also sets how well conditioned
+    # the omega -> tau transform is. Measured on Ne/cc-pVDZ, with the default
+    # Matsubara sampling: 100/dG.min() diverged within ~5 iterations,
+    # 25/dG.min() was stable.
+    beta = beta or 25.0 / dG.min()
+    return beta, omega_max
+
+
+# A run's settings, saved as 'scgw/settings' (each as its repr) and compared
+# when solve_bse_scgw reuses the file. The first set changes the converged F,
+# Sigma, mu and W0 the BSE reads; the second only the path to them (mixing)
+# or the real-axis peaks, not the BSE.
+SCGW_RESULT_SETTINGS = ('method', 'auxbasis', 'grid_accuracy', 'beta', 'omega_max',
+                        'residual_tol')
+SCGW_OTHER_SETTINGS = ('mix', 'mixing', 'diis_size', 'diis_start',
+                       'eta', 'analysis', 'A_window', 'A_range')
+
+
+def scgw_settings(method, beta, omega_max, kwargs):
+    """{name: repr(value)} of SCGW_RESULT_SETTINGS and SCGW_OTHER_SETTINGS for
+    a run with these `kwargs` (those of solve_qp_energy_scgw). Unset optional
+    ones are 'None', their default; grid_accuracy is 'factors handed in' when
+    the ISDF factors were not built by the run, and None for RI."""
+    method = method.upper()
+    if method != 'ISDF':
+        grid = None
+    elif kwargs.get('factors') is not None:
+        grid = 'factors handed in'
+    else:
+        grid = kwargs.get('grid_accuracy', SURFACE_GRID_ACCURACY)
+    s = {'method': method, 'auxbasis': kwargs.get('auxbasis'), 'grid_accuracy': grid,
+         'beta': float(beta), 'omega_max': float(omega_max),
+         'residual_tol': RESIDUAL_CONVERGENCE,
+         'mix': kwargs.get('mix', 'sigma_F'), 'mixing': kwargs.get('mixing', LINEAR_MIXING),
+         'diis_size': kwargs.get('diis_size', DIIS_SIZE),
+         'diis_start': kwargs.get('diis_start', DIIS_START)}
+    s.update({k: kwargs.get(k) for k in ('eta', 'analysis', 'A_window', 'A_range')})
+    return {k: repr(v) for k, v in s.items()}
+
+
 def _solve_qp_energy_scgw(mf, mol, nocc, skip_scf=False, method='ISDF', grid_kind='IR', save_file=None,
                           save_sigma=False, save_W0=False, **kwargs):
     """Self-consistent GW on IR grids, up to (not including) the real axis.
@@ -122,7 +174,7 @@ def _solve_qp_energy_scgw(mf, mol, nocc, skip_scf=False, method='ISDF', grid_kin
         'scgw', with mol), together with what rebuilds the three-index
         factor in the gauge of W0_aux: nocc, mo_energy (of mf), frozen_core,
         auxbasis (when given) and, for ISDF, the factors isdf_D and
-        isdf_X_ao.
+        isdf_X_ao; and the run's settings ('settings', `scgw_settings`).
     save_sigma: also write the converged Sigma (sigma_mo, on omega_points)
         to the h5. Off by default: it is (n_omega, nmo, nmo) complex and
         can be very large for large systems. Ignored without save_file.
@@ -158,24 +210,11 @@ def _solve_qp_energy_scgw(mf, mol, nocc, skip_scf=False, method='ISDF', grid_kin
     # --- Starting point: mean-field orbitals, mu in the middle of the gap ---
     eps = get_orbital_energies(mf, representation='spatial')
 
-    occ, virt = get_occ_virt_indices(eps, nocc)
     mu = 0.5 * (eps[nocc - 1] + eps[nocc])
     F_bare = np.diag(eps)
 
     # --- IR grids: fermion for G/Sigma, boson for chi/W ---
-    # omega_max must cover G, W and Sigma = G*W at once, so it is the sum of
-    # the largest orbital energy (from mu) and the largest transition, padded.
-    dG = np.abs(eps - mu)
-    e_min = eps[virt].min() - eps[occ].max()
-    e_max = eps[virt].max() - eps[occ].min()
-    omega_max = kwargs.get('omega_max') or 3.0 * (dG.max() + e_max)
-
-    # beta must be large enough that the gap is effectively at T = 0, but
-    # not larger: Lambda = beta * omega_max also sets how well conditioned
-    # the omega -> tau transform is. Measured on Ne/cc-pVDZ, with the default
-    # Matsubara sampling: 100/dG.min() diverged within ~5 iterations,
-    # 25/dG.min() was stable.
-    beta = kwargs.get('beta') or 25.0 / dG.min()
+    beta, omega_max = ir_grid_parameters(eps, nocc, kwargs.get('beta'), kwargs.get('omega_max'))
 
     # The default Matsubara sampling only reaches 1.1 - 1.4 x omega_max,
     # which leaves the transform ill-conditioned near tau = 0 and beta, where
@@ -424,7 +463,9 @@ def _solve_qp_energy_scgw(mf, mol, nocc, skip_scf=False, method='ISDF', grid_kin
             # three-index factor in the same auxiliary gauge, and the mean
             # field it started from. The orbital basis is in the saved mol.
             'nocc': nocc, 'mo_energy': eps,
-            'frozen_core': int(getattr(mf, 'frozen_core', 0))}
+            'frozen_core': int(getattr(mf, 'frozen_core', 0)),
+            # what the run was asked for, compared when the file is reused
+            'settings': scgw_settings(method, beta, omega_max, kwargs)}
         if kwargs.get('auxbasis') is not None:
             # a basis name; a dict basis is stored by its repr
             aux = kwargs['auxbasis']
@@ -570,6 +611,72 @@ def _scgw_h5_ready(path, method='ISDF'):
 
 def _as_str(x):
     return x.decode() if isinstance(x, bytes) else str(x)
+
+
+# What solve_bse_scgw hands solve_qp_energy_scgw unless scgw_kwargs says otherwise.
+BSE_SCGW_DEFAULTS = {'eta': 5e-3, 'analysis': 'separate'}
+SETTINGS_RTOL = 1e-8        # numbers (beta, omega_max, ...) closer than this are the same
+
+
+def _setting_differs(saved, wanted):
+    try:
+        a, b = float(saved), float(wanted)
+    except ValueError:
+        return saved != wanted
+    return not np.isclose(a, b, rtol=SETTINGS_RTOL, atol=0.0)
+
+
+def report_scgw_reuse(h5_file, mf, nocc, method, kwargs, verbose=True):
+    """Print what a reused scGW file was run with and where `kwargs` (those
+    solve_qp_energy_scgw would get now, `factors` and `auxbasis` included)
+    ask for something else. Nothing is refused or rerun: a difference may be
+    intended, and rerun=True redoes scGW.
+
+    Differences in SCGW_RESULT_SETTINGS, which change what the BSE reads, are
+    warnings and always printed; the rest, and the saved settings, only with
+    `verbose`. beta and omega_max are compared with what `mf` would give, so
+    a different mean field shows up there. Handed-in ISDF factors are
+    compared with the saved isdf_D instead of by grid_accuracy, and a file
+    made from handed-in factors is compared by grid_accuracy only when it is
+    asked for by name.
+    Returns {name: (saved, wanted)} of the settings that differ.
+    """
+    if verbose:
+        print(f'Reusing {h5_file} (rerun=True redoes scGW)')
+    saved = _load_scgw(h5_file, ('settings',)).get('settings')
+    if saved is None:
+        if verbose:
+            print('  its scGW settings were not recorded (written before they were)')
+        return {}
+    saved = {k: _as_str(v) for k, v in saved.items()}
+    eps = get_orbital_energies(mf, representation='spatial')
+    beta, omega_max = ir_grid_parameters(eps, nocc, kwargs.get('beta'), kwargs.get('omega_max'))
+    wanted = scgw_settings(method, beta, omega_max, kwargs)
+    names = SCGW_RESULT_SETTINGS + SCGW_OTHER_SETTINGS
+    if verbose:
+        print('  saved scGW settings: ' + ', '.join(f'{k}={saved.get(k)}' for k in names))
+
+    # tuple factors only: SlicedFactors hold a rank's rows, not the whole D
+    handed_in = method.upper() == 'ISDF' and isinstance(kwargs.get('factors'), (tuple, list))
+    # grid_accuracy says nothing beside handed-in factors (D is compared
+    # instead), nor, unless asked for by name, when the run had them handed in
+    skip_grid = handed_in or (saved.get('grid_accuracy') == repr('factors handed in')
+                              and 'grid_accuracy' not in kwargs)
+    differ = {k: (saved.get(k), wanted[k]) for k in names
+              if not (skip_grid and k == 'grid_accuracy')
+              and _setting_differs(saved.get(k), wanted[k])}
+    if handed_in:
+        D, D_saved = np.asarray(kwargs['factors'][1]), lib.chkfile.load(h5_file, 'scgw/isdf_D')
+        if D.shape != D_saved.shape or not np.array_equal(D, D_saved):
+            differ['factors'] = (f'isdf_D {D_saved.shape}', f'handed in, D {D.shape}')
+    for k, (s, w) in differ.items():
+        if k in SCGW_OTHER_SETTINGS:
+            if verbose:
+                print(f'  note: {k} = {w} asked for, the file has {s} (no effect on the BSE)')
+        else:
+            print(f'WARNING: reusing {h5_file} with {k} = {s}, but {w} was asked for; '
+                  'the BSE is that of the file (rerun=True redoes scGW)')
+    return differ
 
 
 def _scgw_keys(h5_file):
@@ -775,6 +882,8 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
     1. scGW: reuses save_file + '.h5' when it holds what is needed
        (`_scgw_h5_ready`), else runs `solve_qp_energy_scgw` with save_sigma,
        save_W0 and save_pade (scgw_kwargs go to it, e.g. grid_accuracy, eta).
+       A reused file's recorded settings are compared with these
+       (`report_scgw_reuse`): differences are printed, never refused.
     2. H_qp from the converged F and Pade-continued Sigma
        (`scgw_qp_hamiltonian`, kind `hqp`), eigenpairs (e, U) in the saved
        MO basis C0. The saved Pade fit is used when it was made with
@@ -833,12 +942,14 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
     # --- 1. scGW, run or reused ---
     save_file = save_file[:-3] if save_file.endswith('.h5') else save_file
     h5_file = save_file + '.h5'
+    scgw_kwargs = {**BSE_SCGW_DEFAULTS, **scgw_kwargs}
     if rerun or not _scgw_h5_ready(h5_file, method):
         solve_qp_energy_scgw(mf, mol, nocc, method=method, factors=factors, auxbasis=auxbasis,
                              save_file=save_file, save_sigma=True, save_W0=True, save_pade=True,
-                             **{'eta': 5e-3, 'analysis': 'separate', **scgw_kwargs})
-    elif verbose:
-        print(f'Reusing {h5_file} (rerun=True redoes scGW)')
+                             **scgw_kwargs)
+    else:
+        report_scgw_reuse(h5_file, mf, nocc, method,
+                          dict(scgw_kwargs, auxbasis=auxbasis, factors=factors), verbose)
 
     data = _load_scgw(h5_file, ('method', 'mo_coeff', 'F_mo', 'mu', 'W0_aux', 'nocc',
                                 'frozen_core', 'auxbasis', 'isdf_D', 'isdf_X_ao'))
