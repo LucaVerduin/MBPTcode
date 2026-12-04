@@ -17,11 +17,13 @@ import pytest
 from pyscf import lib
 
 from src.Base.utils.grids.analytic_continuation import pade_fit_elementwise
-from src.SingleReference.GW.scgw import (HQP_ETA, HQP_TOL, SIGMA_PADE_SETTINGS, hermitian_sigma,
+from src.Base.numerics.numerics import Numerics
+from src.SingleReference.GW.scgw import (SIGMA_PADE_SETTINGS, hermitian_sigma,
                                          hermitian_sigma_diag, pack_pade, scgw_qp_hamiltonian,
                                          scgw_sigma_pade)
 
 NMO, NOCC = 8, 3
+HQP = Numerics().hqp
 ZRENORM_TOL = 1e-5      # Ha; measured 4e-6 at the LUMO
 
 
@@ -60,16 +62,30 @@ def _pole_near(F, sigma, guess):
 def test_diagonal_evaluation_is_the_diagonal_of_the_full_one():
     _, _, _, Z, A = _model()
     e = np.random.default_rng(2).uniform(-1, 1, NMO)
-    full = np.array([hermitian_sigma(Z, A, e[p], HQP_ETA)[p, p] for p in range(NMO)])
-    assert np.array_equal(hermitian_sigma_diag(Z, A, e, HQP_ETA), full)
+    full = np.array([hermitian_sigma(Z, A, e[p], HQP.eta)[p, p] for p in range(NMO)])
+    assert np.array_equal(hermitian_sigma_diag(Z, A, e, HQP.eta), full)
 
 
 def test_diag_reaches_its_fixed_point():
     F, mu, _, Z, A = _model()
     e, U, info = scgw_qp_hamiltonian(F, mu, Z, A, NOCC, kind='diag', verbose=False)
     assert info['converged'] and np.array_equal(U, np.eye(NMO))
-    residual = e - np.diag(F) - hermitian_sigma_diag(Z, A, e, HQP_ETA)
-    assert np.abs(residual).max() < HQP_TOL
+    residual = e - np.diag(F) - hermitian_sigma_diag(Z, A, e, HQP.eta)
+    assert np.abs(residual).max() < HQP.tol
+
+
+def test_the_iteration_reads_its_settings_from_numerics():
+    F, mu, _, Z, A = _model()
+    one = Numerics(hqp={'max_cycle': 1})
+    info = scgw_qp_hamiltonian(F, mu, Z, A, NOCC, kind='qsgw', numerics=one, verbose=False)[2]
+    assert info == {'cycles': 1, 'converged': False}
+
+
+@pytest.mark.parametrize('bad', [{'max_cycle': 0}, {'mixing': 0.0}, {'tol': -1.0},
+                                 {'eta': -1e-3}, {'deriv_step': 0.0}])
+def test_bad_hqp_settings_are_refused(bad):
+    with pytest.raises(ValueError, match=next(iter(bad))):
+        Numerics(hqp=bad)
 
 
 def test_zrenorm_lands_on_the_poles_at_the_gap():

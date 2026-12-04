@@ -284,6 +284,26 @@ DOWNFOLDING_SRG_S = 500.0
 # regularization is not needed there; closer in, the undamped terms of
 # 'averaged' (eta = 0) grow without bound.
 DOWNFOLDING_POLE_MARGIN = 3.0
+
+# The static quasiparticle Hamiltonian of BSE@scGW
+# (`GW.scgw.scgw_qp_hamiltonian`), from the Pade fit of the converged Sigma.
+# Sigma(e) is read at e + i HQP_ETA, the retarded side, just off the real axis:
+# small next to every level spacing so it does not shift the QP energies, but
+# nonzero so a level on a pole of the fit does not divide by zero.
+HQP_ETA = 1e-4
+# The 'diag' and 'qsgw' fixed points stop when no energy moves more than
+# HQP_TOL Hartree (3e-6 eV), far below the meV the BSE roots are read to.
+HQP_TOL = 1e-7
+# Cycles before an unconverged H_qp is returned, warned about and flagged; on
+# water/cc-pVDZ both iterations take about 20.
+HQP_MAX_CYCLE = 100
+# Weight of the new iterate: half damps the oscillation a steep Sigma near a
+# level causes without slowing a well-behaved fixed point much.
+HQP_MIXING = 0.5
+# Central-difference step for Sigma'(mu) ('zrenorm'), Hartree: mu +- 1e-3 stays
+# well inside any molecular gap, where Sigma is smooth and pole-free, and the
+# truncation error (step^2 Sigma''') is far below the round-off floor of it.
+HQP_DERIV_STEP = 1e-3
 # The 'sigma_poles' check warns when the SRG damping moves an element of
 # Sigma_bar^E by more than this, in Ha: max |Sigma_bar(s) - Sigma_bar(inf)|.
 # The damping is the regularization at work, so a small one is expected;

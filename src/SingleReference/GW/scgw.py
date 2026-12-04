@@ -33,6 +33,7 @@ import h5py
 from pyscf import lib
 from src.Solvers.diis import DIIS
 from src.Base.numerics.constants import SURFACE_GRID_ACCURACY
+from src.Base.numerics.numerics import numerics_or_default
 from src.Base.pyscf.pyscf_interface import get_orbital_energies
 from src.Base.utils.grids.time_frequency import (TimeFrequencyGrid)
 from src.Base.orbital_spaces import get_occ_virt_indices
@@ -589,11 +590,6 @@ def solve_qp_energy_scgw(mf, mol, nocc, ref_file=None, method='ISDF', grid_kind=
 # (`save_W0`) or, for comparison, with the RPA W at the H_qp spectrum.
 
 BSE_HQP_KINDS = ('diag', 'static', 'zrenorm', 'qsgw')
-HQP_ETA = 1e-4              # Ha; Sigma(e) is read at e + i HQP_ETA (retarded side)
-HQP_TOL = 1e-7              # Ha; max |de| at which the diag / qsgw iterations stop
-HQP_MAX_CYCLE = 100
-HQP_MIXING = 0.5            # weight of the new iterate in the diag / qsgw iterations
-HQP_DERIV_STEP = 1e-3       # Ha; central-difference step for Sigma'(mu) ('zrenorm')
 
 
 def _scgw_h5_ready(path, method='ISDF'):
@@ -619,9 +615,9 @@ SETTINGS_RTOL = 1e-8        # numbers (beta, omega_max, ...) closer than this ar
 MOL_COORD_TOL = 1e-6        # Bohr; nuclei closer than this to the saved ones are the same
 
 
-def check_same_molecule(h5_file, mol, tol=MOL_COORD_TOL):
+def check_same_molecule(h5_file, mol):
     """Refuse `mol` unless it is the molecule saved in `h5_file`: the same
-    nuclei (charges) at the same positions (to `tol` Bohr) and the same
+    nuclei (charges) at the same positions (to MOL_COORD_TOL Bohr) and the same
     number of AOs. The saved MOs, F and W0 belong to that molecule; the
     shape checks alone would pass any molecule with the same basis size."""
     saved = lib.chkfile.load_mol(h5_file)
@@ -632,9 +628,9 @@ def check_same_molecule(h5_file, mol, tol=MOL_COORD_TOL):
                          f'{saved.atom_charges().tolist()}), not natm {mol.natm}, '
                          f'nao {mol.nao_nr()}, charges {mol.atom_charges().tolist()}')
     shift = np.abs(saved.atom_coords() - mol.atom_coords()).max()
-    if shift > tol:
+    if shift > MOL_COORD_TOL:
         raise ValueError(f'{h5_file} is for another geometry: nuclei up to '
-                         f'{shift:.2e} Bohr from the saved ones (tolerance {tol:g})')
+                         f'{shift:.2e} Bohr from the saved ones (tolerance {MOL_COORD_TOL:g})')
 
 
 def _setting_differs(saved, wanted):
@@ -771,9 +767,8 @@ def hermitian_sigma_diag(pade_Z, pade_A, w, eta=0.0):
     return np.real(result)
 
 
-def scgw_qp_hamiltonian(F, mu, pade_Z, pade_A, nocc, kind='diag', eta=HQP_ETA,
-                        tol=HQP_TOL, max_cycle=HQP_MAX_CYCLE, mixing=HQP_MIXING,
-                        deriv_step=HQP_DERIV_STEP, verbose=True):
+def scgw_qp_hamiltonian(F, mu, pade_Z, pade_A, nocc, kind='diag', numerics=None,
+                        verbose=True):
     """(e, U, info): a static H_qp from the converged scGW F and Sigma, in the
     basis F and Sigma are in (the saved mean-field MOs), as eigenpairs H U = U e.
 
@@ -794,6 +789,10 @@ def scgw_qp_hamiltonian(F, mu, pade_Z, pade_A, nocc, kind='diag', eta=HQP_ETA,
                 Sigma stays the scGW one: only its static projection is made
                 self-consistent, unlike qsGW, which rebuilds Sigma each cycle.
 
+    numerics: the `Numerics` whose `hqp` section is read (None for the
+    defaults): eta, Sigma(e) is read at e + i eta; tol, max_cycle and mixing
+    of the 'diag' / 'qsgw' iterations; deriv_step of Sigma'(mu).
+
     info: 'cycles' and 'converged' for 'diag' / 'qsgw', 'Z_range' for 'zrenorm'.
 
     'diag' and 'qsgw' read Sigma at every orbital energy, deep core and high
@@ -807,6 +806,8 @@ def scgw_qp_hamiltonian(F, mu, pade_Z, pade_A, nocc, kind='diag', eta=HQP_ETA,
     kind = kind.lower()
     if kind not in BSE_HQP_KINDS:
         raise ValueError(f"kind={kind!r}; choose one of {BSE_HQP_KINDS}")
+    h = numerics_or_default(numerics).hqp
+    eta, tol, max_cycle, mixing = h.eta, h.tol, h.max_cycle, h.mixing
     nmo = F.shape[0]
     sig = lambda w, e=0.0: hermitian_sigma(pade_Z, pade_A, w, e)
     info = {}
@@ -844,7 +845,7 @@ def scgw_qp_hamiltonian(F, mu, pade_Z, pade_A, nocc, kind='diag', eta=HQP_ETA,
         if kind == 'static':
             H = F + S_mu
         else:
-            dS = (sig(mu + deriv_step) - sig(mu - deriv_step)) / (2 * deriv_step)
+            dS = (sig(mu + h.deriv_step) - sig(mu - h.deriv_step)) / (2 * h.deriv_step)
             m, V = np.linalg.eigh(np.eye(nmo) - dS)       # Z^-1
             if m.min() <= 0:
                 raise RuntimeError(f"1 - Sigma'(mu) has eigenvalue {m.min():.3e} <= 0")
@@ -929,7 +930,8 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
     auxbasis: required for 'RI' (checked against the one the .h5 records);
         for 'ISDF' only used when scGW runs and builds its factors.
     factors: precomputed `separable_factors`, only used when ISDF scGW runs.
-    numerics: the BSE's `Numerics` (nroots, conv_tol, ...); None for defaults.
+    numerics: the `Numerics` of the BSE (bse: nroots, conv_tol, ...) and of
+        H_qp (hqp: eta, tol, max_cycle, mixing, deriv_step); None for defaults.
     probe: the driver's (A - B) stability check; False by default. The DF
         route refuses it beside 'one-body' (it probes before the solve).
 
@@ -1015,6 +1017,7 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
     # --- 2. H_qp ---
     pade_Z, pade_A, sigma_pade = scgw_sigma_pade(h5_file, verbose=verbose)
     e_qp, U, hqp_info = scgw_qp_hamiltonian(F_mo, mu, pade_Z, pade_A, nocc, kind=hqp,
+                                            numerics=numerics,
                                             verbose=verbose)
 
     # --- 3. orbitals, diagonal, one-body term, W ---

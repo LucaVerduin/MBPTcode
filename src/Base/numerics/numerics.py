@@ -31,6 +31,7 @@ The fields:
     adc         the excitation-energy ADC solve of a state model
     properties  the spin-orbit operator of the properties pass
     downfolding the static environment self-energy of the RPA downfolding
+    hqp         the static quasiparticle Hamiltonian of BSE@scGW
 
 The excited-state chain and the composed surfaces hold one and read every
 setting from it (`chain_settings.chain_setting`); the drivers build it
@@ -51,6 +52,8 @@ from src.Base.numerics.constants import (BSE_ADJOINTS, BSE_DAVIDSON_CONV_TOL,
                                          DEFAULT_NPADE, DEFAULT_TAU_TARGET,
                                          DOWNFOLDING_CONTINUATION_MARGIN,
                                          DOWNFOLDING_POLE_MARGIN, DOWNFOLDING_SRG_S,
+                                         HQP_DERIV_STEP, HQP_ETA, HQP_MAX_CYCLE,
+                                         HQP_MIXING, HQP_TOL,
                                          EVGW_DAMPING, EVGW_DIIS_SIZE, EVGW_DIIS_START,
                                          EVGW_MAX_CYCLE, EVGW_TOL, IMAGFREQ_NFREQ, GW_DENSITY_NFREQ,
                                          GW_DENSITY_GRID, IMAGINARY_FREQUENCY_GRIDS,
@@ -545,6 +548,36 @@ class DownfoldingNumerics:
 
 
 @dataclass(frozen=True)
+class HqpNumerics:
+    """The static quasiparticle Hamiltonian of BSE@scGW
+    (`GW.scgw.scgw_qp_hamiltonian`): eta, how far above the real axis Sigma
+    is read, Hartree; tol, the largest energy move, Hartree, at which the
+    'diag' and 'qsgw' iterations stop; max_cycle, their cycles before the
+    last iterate is returned, warned and flagged; mixing, the new iterate's
+    weight in them; deriv_step, the central-difference step of Sigma'(mu)
+    for 'zrenorm', Hartree.
+
+    Refused when built: a negative eta, a tol or deriv_step that is not
+    positive, max_cycle below 1 and mixing outside (0, 1]."""
+    eta: float = HQP_ETA
+    tol: float = HQP_TOL
+    max_cycle: int = HQP_MAX_CYCLE
+    mixing: float = HQP_MIXING
+    deriv_step: float = HQP_DERIV_STEP
+
+    def __post_init__(self):
+        if not self.eta >= 0:
+            raise ValueError(f'eta={self.eta!r}: a non-negative energy, Hartree')
+        for name in ('tol', 'deriv_step'):
+            if not getattr(self, name) > 0:
+                raise ValueError(f'{name}={getattr(self, name)!r}: a positive energy, Hartree')
+        if not (isinstance(self.max_cycle, Integral) and self.max_cycle >= 1):
+            raise ValueError(f'max_cycle={self.max_cycle!r}: a positive count')
+        if not 0 < self.mixing <= 1:
+            raise ValueError(f"mixing={self.mixing!r}: the new iterate's weight, in (0, 1]")
+
+
+@dataclass(frozen=True)
 class ADCNumerics:
     """The excitation-energy ADC solve of a state model
     (`gradients.adc.ee_state_model.ADC2State`, `eeADC.solve.solve_ee_adc`):
@@ -601,7 +634,7 @@ SECTIONS = {'isdf': IsdfNumerics, 'scf': ScfNumerics, 'span': SpanNumerics,
             'imagfreq': ImagFreqNumerics,
             'gwdensity': GWDensityNumerics, 'adc': ADCNumerics,
             'properties': PropertiesNumerics,
-            'downfolding': DownfoldingNumerics}
+            'downfolding': DownfoldingNumerics, 'hqp': HqpNumerics}
 
 #: The chain's flat setting names (the keywords a `SurfaceSpec` row and the
 #: chain's attributes use) and the field of `Numerics` each one is.
@@ -855,6 +888,7 @@ class Numerics:
     adc: ADCNumerics = field(default_factory=ADCNumerics)
     properties: PropertiesNumerics = field(default_factory=PropertiesNumerics)
     downfolding: DownfoldingNumerics = field(default_factory=DownfoldingNumerics)
+    hqp: HqpNumerics = field(default_factory=HqpNumerics)
     parent: Optional[str] = None
     change: tuple = ()
     reason: Optional[str] = None
