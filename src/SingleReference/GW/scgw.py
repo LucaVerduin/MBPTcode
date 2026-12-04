@@ -616,6 +616,25 @@ def _as_str(x):
 # What solve_bse_scgw hands solve_qp_energy_scgw unless scgw_kwargs says otherwise.
 BSE_SCGW_DEFAULTS = {'eta': 5e-3, 'analysis': 'separate'}
 SETTINGS_RTOL = 1e-8        # numbers (beta, omega_max, ...) closer than this are the same
+MOL_COORD_TOL = 1e-6        # Bohr; nuclei closer than this to the saved ones are the same
+
+
+def check_same_molecule(h5_file, mol, tol=MOL_COORD_TOL):
+    """Refuse `mol` unless it is the molecule saved in `h5_file`: the same
+    nuclei (charges) at the same positions (to `tol` Bohr) and the same
+    number of AOs. The saved MOs, F and W0 belong to that molecule; the
+    shape checks alone would pass any molecule with the same basis size."""
+    saved = lib.chkfile.load_mol(h5_file)
+    if (saved.natm != mol.natm or saved.nao_nr() != mol.nao_nr()
+            or not np.array_equal(saved.atom_charges(), mol.atom_charges())):
+        raise ValueError(f'{h5_file} is for another molecule or basis '
+                         f'(natm {saved.natm}, nao {saved.nao_nr()}, charges '
+                         f'{saved.atom_charges().tolist()}), not natm {mol.natm}, '
+                         f'nao {mol.nao_nr()}, charges {mol.atom_charges().tolist()}')
+    shift = np.abs(saved.atom_coords() - mol.atom_coords()).max()
+    if shift > tol:
+        raise ValueError(f'{h5_file} is for another geometry: nuclei up to '
+                         f'{shift:.2e} Bohr from the saved ones (tolerance {tol:g})')
 
 
 def _setting_differs(saved, wanted):
@@ -905,7 +924,8 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
         from the .h5, the gauge of W0_aux), or 'RI', the RI tensor of
         `auxbasis` rebuilt by `build_B_ri` (the Cholesky gauge W0_aux was saved
         in; never pyscf's with_df, whose aux index may be rotated). mf, mol and
-        nocc must be those of the scGW run (closed shell, no frozen core).
+        nocc must be those of the scGW run (closed shell, no frozen core);
+        mol is checked against the saved one (`check_same_molecule`).
     auxbasis: required for 'RI' (checked against the one the .h5 records);
         for 'ISDF' only used when scGW runs and builds its factors.
     factors: precomputed `separable_factors`, only used when ISDF scGW runs.
@@ -953,6 +973,7 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
 
     data = _load_scgw(h5_file, ('method', 'mo_coeff', 'F_mo', 'mu', 'W0_aux', 'nocc',
                                 'frozen_core', 'auxbasis', 'isdf_D', 'isdf_X_ao'))
+    check_same_molecule(h5_file, mol)
     saved_method = _as_str(data['method']).upper()
     if saved_method != method:
         raise ValueError(f'{h5_file} is a {saved_method} run, not {method}')

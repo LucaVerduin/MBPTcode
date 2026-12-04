@@ -13,8 +13,8 @@ F and Pade-continued Sigma into a static H_qp and solves the BSE through
   - 'one-body' differs from 'rotate' only by the occupied-virtual mixing it
     drops, and 'diag' has no off-diagonal part, so the two coincide there;
   - a second call reuses the .h5 instead of rerunning scGW, with the same
-    roots and its saved Pade fit, and a file of the other method or a bad
-    option is refused;
+    roots and its saved Pade fit, and a file of the other method or another
+    geometry, or a bad option, is refused;
   - on reuse, a setting that changes the BSE (beta, the ISDF factors) is
     warned about, one that does not (eta) only noted, and a file from before
     settings were recorded is reused without either.
@@ -183,6 +183,15 @@ def test_a_file_of_the_other_method_is_refused(water):
     w = water
     with pytest.raises(ValueError, match='ISDF run, not RI'):
         solve_bse_scgw(w['mf'], w['mol'], w['nocc'], w['files']['ISDF'], method='RI',
+                       auxbasis=AUX, numerics=NUM, verbose=False)
+
+
+def test_a_file_of_another_geometry_is_refused(water):
+    w = water
+    moved = w['mol'].copy()
+    moved.set_geom_(w['mol'].atom_coords() + 1e-3, unit='Bohr')
+    with pytest.raises(ValueError, match='another geometry'):
+        solve_bse_scgw(w['mf'], moved, w['nocc'], w['files']['RI'], method='RI',
                        auxbasis=AUX, numerics=NUM, verbose=False)
 
 
