@@ -50,9 +50,14 @@ MOL_COORD_TOL = 1e-6        # Bohr; nuclei closer than this to the saved ones ar
 
 def check_same_molecule(h5_file, mol):
     """Refuse `mol` unless it is the molecule saved in `h5_file`: the same
-    nuclei (charges) at the same positions (to MOL_COORD_TOL Bohr) and the same
-    number of AOs. The saved MOs, F and W0 belong to that molecule; the
-    shape checks alone would pass any molecule with the same basis size."""
+    nuclei (charges) at the same positions (to MOL_COORD_TOL Bohr), the same
+    basis, total charge and spin. The saved MOs, F and W0 belong to that
+    molecule; the shape checks alone would pass any molecule with the same
+    basis size (water is 24 AOs in cc-pVDZ and in def2-SVP alike).
+
+    The basis is compared by its shells (the saved mol's parsed `_basis`,
+    which every scGW run writes with `save_mol`), so two spellings of one
+    basis ('cc-pVDZ', 'ccpvdz') agree and two bases of one size do not."""
     saved = lib.chkfile.load_mol(h5_file)
     if (saved.natm != mol.natm or saved.nao_nr() != mol.nao_nr()
             or not np.array_equal(saved.atom_charges(), mol.atom_charges())):
@@ -60,6 +65,13 @@ def check_same_molecule(h5_file, mol):
                          f'(natm {saved.natm}, nao {saved.nao_nr()}, charges '
                          f'{saved.atom_charges().tolist()}), not natm {mol.natm}, '
                          f'nao {mol.nao_nr()}, charges {mol.atom_charges().tolist()}')
+    if saved._basis != mol._basis or bool(saved.cart) != bool(mol.cart):
+        raise ValueError(f'{h5_file} is for another basis: {saved.basis!r}'
+                         f'{" (cartesian)" if saved.cart else ""}, not {mol.basis!r}'
+                         f'{" (cartesian)" if mol.cart else ""}')
+    if saved.charge != mol.charge or saved.spin != mol.spin:
+        raise ValueError(f'{h5_file} is for charge {saved.charge}, spin {saved.spin}, '
+                         f'not charge {mol.charge}, spin {mol.spin}')
     shift = np.abs(saved.atom_coords() - mol.atom_coords()).max()
     if shift > MOL_COORD_TOL:
         raise ValueError(f'{h5_file} is for another geometry: nuclei up to '

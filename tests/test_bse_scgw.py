@@ -196,6 +196,22 @@ def test_a_file_of_another_geometry_is_refused(water):
                        auxbasis=AUX, numerics=NUM, verbose=False)
 
 
+def test_a_file_of_another_basis_of_the_same_size_is_refused(water):
+    # water has 24 AOs in cc-pVDZ and in def2-SVP: the shapes alone agree
+    w = water
+    other = gto.M(atom=WATER, basis='def2-svp', verbose=0)
+    assert other.nao_nr() == w['mol'].nao_nr()
+    with pytest.raises(ValueError, match='another basis'):
+        solve_bse_scgw(w['mf'], other, w['nocc'], w['files']['RI'], method='RI',
+                       auxbasis=AUX, numerics=NUM, verbose=False)
+
+
+def test_another_spelling_of_the_basis_is_the_same_basis(water):
+    w = water
+    respelled = gto.M(atom=WATER, basis='ccpVDZ', verbose=0)
+    bse_scgw.check_same_molecule(w['files']['RI'] + '.h5', respelled)
+
+
 @pytest.mark.parametrize('kw, match', [
     ({'method': 'RI', 'auxbasis': None}, 'needs auxbasis'),
     ({'hqp': 'nonsense'}, 'hqp='),
