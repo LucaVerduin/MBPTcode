@@ -58,6 +58,11 @@ DIIS_SIZE = 8               # DIIS subspace; 0 mixes linearly throughout
 DIIS_START = 3              # linear-mixing iterations before DIIS takes over
 MAX_SCF_ITER = 150          # cap on scGW iterations
 
+# How the converged Sigma(i w_n) is Pade-fitted, by solve_qp_energy_scgw and
+# for BSE@scGW alike. Saved beside a saved fit ('scgw/pade_settings'), so a
+# reader can tell whether refitting sigma_mo would give the same fit.
+SIGMA_PADE_SETTINGS = {'max_order': 24, 'greedy': True, 'symmetric': True}
+
 def pack_sigma_F(sigma, F, sigma_weight=1.0):
     """(Sigma, F) as one real vector, for DIIS.
 
@@ -513,12 +518,10 @@ def solve_qp_energy_scgw(mf, mol, nocc, ref_file=None, method='ISDF', grid_kind=
         sigma = lib.chkfile.load(ref_file, 'scgw/sigma_mo')
 
     # --- Real axis: Pade-continue Sigma, build G(omega), find peaks of A ---
-    pade_max_order = 24
     z_fit = mu + 1j * omega_points
 
     # Fit once; finish_qp_from_pade then evaluates Sigma(w) from the fit.
-    pade_Z, pade_A = pade_fit_elementwise(z_fit, sigma, greedy=True,
-                                          symmetric=True, max_order=pade_max_order)
+    pade_Z, pade_A = pade_fit_elementwise(z_fit, sigma, **SIGMA_PADE_SETTINGS)
 
     print(f'Pade check, max |Sigma_pade(i*w_n) - Sigma(i*w_n)|: '
         f'{np.max(np.abs(pade_eval_elementwise(z_fit, pade_Z, pade_A) - sigma))}\n')
@@ -530,6 +533,7 @@ def solve_qp_energy_scgw(mf, mol, nocc, ref_file=None, method='ISDF', grid_kind=
         # back (Z, A) for trace_Greal_from_pade, e.g. to redo A at another eta.
         lib.chkfile.save(save_file + '.h5', 'scgw/pade',
                          pack_pade(pade_Z, pade_A, omega_points))
+        lib.chkfile.save(save_file + '.h5', 'scgw/pade_settings', SIGMA_PADE_SETTINGS)
 
     return finish_qp_from_pade(mf, mol, pade_Z, pade_A, F, mu, E_gm,
                                 save_file=save_file, **kwargs)
@@ -544,7 +548,6 @@ def solve_qp_energy_scgw(mf, mol, nocc, ref_file=None, method='ISDF', grid_kind=
 # (`save_W0`) or, for comparison, with the RPA W at the H_qp spectrum.
 
 BSE_HQP_KINDS = ('diag', 'static', 'zrenorm', 'qsgw')
-BSE_PADE_MAX_ORDER = 24     # as in solve_qp_energy_scgw
 HQP_ETA = 1e-4              # Ha; Sigma(e) is read at e + i HQP_ETA (retarded side)
 HQP_TOL = 1e-7              # Ha; max |de| at which the diag / qsgw iterations stop
 HQP_MAX_CYCLE = 100
@@ -569,17 +572,56 @@ def _as_str(x):
     return x.decode() if isinstance(x, bytes) else str(x)
 
 
-def scgw_sigma_pade(data, max_order=BSE_PADE_MAX_ORDER):
-    """(pade_Z, pade_A) of Sigma(z), z = mu + i w_n, from a loaded 'scgw' group:
-    a refit of sigma_mo when saved (as solve_qp_energy_scgw fits it), else the
-    saved Pade fit as is."""
-    mu, omega_points = float(data['mu']), data['omega_points']
-    if 'sigma_mo' in data:
-        return pade_fit_elementwise(mu + 1j * omega_points, data['sigma_mo'],
-                                    greedy=True, symmetric=True, max_order=max_order)
-    if 'pade' in data:
-        return unpack_pade(data['pade'], omega_points, mu)
-    raise ValueError("no 'sigma_mo' or 'pade' in the scGW data")
+def _scgw_keys(h5_file):
+    with h5py.File(h5_file, 'r') as f:
+        return set(f['scgw'].keys())
+
+
+def _load_scgw(h5_file, keys):
+    """{key: value} of the 'scgw' group for the `keys` it holds, read one by
+    one, so large entries nobody asked for (sigma_mo) stay on disk."""
+    present = _scgw_keys(h5_file)
+    return {k: lib.chkfile.load(h5_file, 'scgw/' + k) for k in keys if k in present}
+
+
+def _plain(settings):
+    """A loaded settings group with numpy scalars as Python values."""
+    return {k: _as_str(v) if isinstance(v, bytes) else np.asarray(v).item()
+            for k, v in settings.items()}
+
+
+def scgw_sigma_pade(h5_file, settings=None, verbose=True):
+    """(pade_Z, pade_A, source): the Pade fit of Sigma(z), z = mu + i w_n,
+    from a scGW .h5, with `settings` overriding SIGMA_PADE_SETTINGS.
+
+    The saved fit ('scgw/pade') when the settings it records are these
+    (source 'saved'); else a refit of 'scgw/sigma_mo' with them ('refit');
+    else, with no sigma_mo to refit, the saved fit as is, warned about
+    ('saved'). Files from before the settings were recorded refit when they
+    can. sigma_mo is only read from disk to refit.
+    """
+    settings = {**SIGMA_PADE_SETTINGS, **(settings or {})}
+    keys = _scgw_keys(h5_file)
+    d = _load_scgw(h5_file, ('mu', 'omega_points', 'pade_settings'))
+    mu, omega_points = float(d['mu']), d['omega_points']
+    saved = _plain(d['pade_settings']) if 'pade_settings' in d else None
+    if 'pade' in keys and saved == settings:
+        return (*unpack_pade(lib.chkfile.load(h5_file, 'scgw/pade'), omega_points, mu),
+                'saved')
+    why = ('no fit saved' if 'pade' not in keys else
+           'the saved fit records no settings' if saved is None else
+           f'the saved fit was made with {saved}')
+    if 'sigma_mo' in keys:
+        if verbose:
+            print(f'Refitting Sigma with {settings}: {why}')
+        sigma = lib.chkfile.load(h5_file, 'scgw/sigma_mo')
+        return (*pade_fit_elementwise(mu + 1j * omega_points, sigma, **settings), 'refit')
+    if 'pade' in keys:
+        print(f'WARNING: using the saved Pade fit of Sigma as is, not one with '
+              f'{settings}: {why}, and there is no sigma_mo to refit')
+        return (*unpack_pade(lib.chkfile.load(h5_file, 'scgw/pade'), omega_points, mu),
+                'saved')
+    raise ValueError(f"no 'sigma_mo' or 'pade' in {h5_file}")
 
 
 def hermitian_sigma(pade_Z, pade_A, w, eta=0.0):
@@ -735,7 +777,8 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
        save_W0 and save_pade (scgw_kwargs go to it, e.g. grid_accuracy, eta).
     2. H_qp from the converged F and Pade-continued Sigma
        (`scgw_qp_hamiltonian`, kind `hqp`), eigenpairs (e, U) in the saved
-       MO basis C0.
+       MO basis C0. The saved Pade fit is used when it was made with
+       SIGMA_PADE_SETTINGS, else sigma_mo is refitted (`scgw_sigma_pade`).
     3. The BSE through the package's own Davidson driver (`solve_bse`,
        integrals='isdf' or 'df', static kernel) on these inputs, in
        orbitals='rotate'   the eigenvectors of H_qp, C' = C0 U, diagonal e; or
@@ -767,7 +810,8 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
     'exciton_descriptors', 'davidson_flags', 'min_eig_amb', 'timings', ...)
     plus 'e_qp' and 'U' (eigenpairs of H_qp in C0), 'mo_coeff', 'gap' (QP gap,
     Ha), 'max_H_ov' (for 'one-body'), 'hqp_info', 'hqp', 'kernel',
-    'orbitals', 'method', 'h5_file'.
+    'orbitals', 'method', 'h5_file' and 'sigma_pade' ('saved' or 'refit',
+    `scgw_sigma_pade`).
     """
     # Lazy: the BSE stack is only needed here, and scgw stays light to import.
     from src.Base.numerics.constants import SEPARABLE_AUX_GAUGE
@@ -796,7 +840,8 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
     elif verbose:
         print(f'Reusing {h5_file} (rerun=True redoes scGW)')
 
-    data = lib.chkfile.load(h5_file, 'scgw')
+    data = _load_scgw(h5_file, ('method', 'mo_coeff', 'F_mo', 'mu', 'W0_aux', 'nocc',
+                                'frozen_core', 'auxbasis', 'isdf_D', 'isdf_X_ao'))
     saved_method = _as_str(data['method']).upper()
     if saved_method != method:
         raise ValueError(f'{h5_file} is a {saved_method} run, not {method}')
@@ -836,7 +881,7 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
                                 numerics=numerics)[2]
 
     # --- 2. H_qp ---
-    pade_Z, pade_A = scgw_sigma_pade(data)
+    pade_Z, pade_A, sigma_pade = scgw_sigma_pade(h5_file, verbose=verbose)
     e_qp, U, hqp_info = scgw_qp_hamiltonian(F_mo, mu, pade_Z, pade_A, nocc, kind=hqp,
                                             verbose=verbose)
 
@@ -884,5 +929,5 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
 
     info.update(e_qp=e_qp, U=U, mo_coeff=mf_x.mo_coeff, gap=float(gap), max_H_ov=max_H_ov,
                 hqp_info=hqp_info, hqp=str(hqp).lower(), kernel=kernel, orbitals=orbitals,
-                method=method, h5_file=h5_file)
+                method=method, h5_file=h5_file, sigma_pade=sigma_pade)
     return omega, X, Y, info

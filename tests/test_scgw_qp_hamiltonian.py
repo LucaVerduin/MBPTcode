@@ -7,13 +7,19 @@ so every claim here is checked against a self-energy whose answer is known:
   - `hermitian_sigma_diag` is the diagonal of `hermitian_sigma`, bit for bit;
   - 'diag' converges to its own fixed point e_p = F_pp + Re Sigma_pp(e_p);
   - 'zrenorm', the linearisation around mu, lands on the poles of G at the
-    HOMO and LUMO.
+    HOMO and LUMO;
+  - `scgw_sigma_pade` takes a saved fit only when it records the settings
+    asked for, refits sigma_mo otherwise, and falls back to the saved fit
+    when there is nothing to refit.
 """
 import numpy as np
+import pytest
+from pyscf import lib
 
 from src.Base.utils.grids.analytic_continuation import pade_fit_elementwise
-from src.SingleReference.GW.scgw import (HQP_ETA, HQP_TOL, hermitian_sigma,
-                                         hermitian_sigma_diag, scgw_qp_hamiltonian)
+from src.SingleReference.GW.scgw import (HQP_ETA, HQP_TOL, SIGMA_PADE_SETTINGS, hermitian_sigma,
+                                         hermitian_sigma_diag, pack_pade, scgw_qp_hamiltonian,
+                                         scgw_sigma_pade)
 
 NMO, NOCC = 8, 3
 ZRENORM_TOL = 1e-5      # Ha; measured 4e-6 at the LUMO
@@ -31,10 +37,15 @@ def _model():
     def sigma(z):
         return sum(np.outer(v, v) / (z - p) for v, p in zip(V, poles))
 
-    w = np.linspace(0.01, 30, 120)
-    Z, A = pade_fit_elementwise(mu + 1j * w, np.array([sigma(mu + 1j * x) for x in w]),
-                                greedy=True, symmetric=True, max_order=24)
+    Z, A = pade_fit_elementwise(mu + 1j * W_N, _on_axis(sigma, mu), **SIGMA_PADE_SETTINGS)
     return F, mu, sigma, Z, A
+
+
+W_N = np.linspace(0.01, 30, 120)
+
+
+def _on_axis(sigma, mu):
+    return np.array([sigma(mu + 1j * x) for x in W_N])
 
 
 def _pole_near(F, sigma, guess):
@@ -67,3 +78,45 @@ def test_zrenorm_lands_on_the_poles_at_the_gap():
     for p in (NOCC - 1, NOCC):
         assert abs(e[p] - _pole_near(F, sigma, e[p])) < ZRENORM_TOL, p
 
+
+
+def _h5(path, pade=True, settings=SIGMA_PADE_SETTINGS, sigma_mo=True):
+    """A scGW-like .h5 with the model's Sigma, its fit and the fit's settings."""
+    _, mu, sigma, Z, A = _model()
+    data = {'mu': mu, 'omega_points': W_N}
+    if sigma_mo:
+        data['sigma_mo'] = _on_axis(sigma, mu)
+    if pade:
+        data['pade'] = pack_pade(Z, A, W_N)
+    if pade and settings is not None:
+        data['pade_settings'] = settings
+    lib.chkfile.save(str(path), 'scgw', data)
+    return str(path), Z, A
+
+
+def test_a_fit_with_the_wanted_settings_is_taken_as_saved(tmp_path):
+    path, Z, A = _h5(tmp_path / 'a.h5')
+    Zs, As, source = scgw_sigma_pade(path, verbose=False)
+    assert source == 'saved'
+    # the saved fit is the refit, bit for bit
+    assert np.array_equal(Zs, Z) and np.array_equal(As, A)
+
+
+@pytest.mark.parametrize('case', ['other settings', 'no settings', 'no fit'])
+def test_sigma_is_refitted_when_the_saved_fit_will_not_do(tmp_path, case):
+    path, Z, A = _h5(tmp_path / 'b.h5', pade=case != 'no fit',
+                     settings=None if case == 'no settings' else SIGMA_PADE_SETTINGS)
+    settings = {'max_order': 10} if case == 'other settings' else None
+    Zs, As, source = scgw_sigma_pade(path, settings=settings, verbose=False)
+    assert source == 'refit'
+    if case == 'other settings':
+        assert len(As) <= 10
+    else:
+        assert np.array_equal(Zs, Z) and np.array_equal(As, A)
+
+
+def test_without_sigma_the_saved_fit_is_used_as_is(tmp_path, capsys):
+    path, Z, A = _h5(tmp_path / 'c.h5', sigma_mo=False)
+    Zs, As, source = scgw_sigma_pade(path, settings={'max_order': 10}, verbose=False)
+    assert source == 'saved' and np.array_equal(As, A)
+    assert 'WARNING' in capsys.readouterr().out
