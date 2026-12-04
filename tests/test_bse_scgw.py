@@ -12,6 +12,8 @@ F and Pade-continued Sigma into a static H_qp and solves the BSE through
     full G, so a static projection is near them, not on them;
   - 'one-body' differs from 'rotate' only by the occupied-virtual mixing it
     drops, and 'diag' has no off-diagonal part, so the two coincide there;
+  - kernel='rpa' beside 'one-body', whose W is built here rather than in the
+    driver, agrees between ISDF and RI;
   - a second call reuses the .h5 instead of rerunning scGW, with the same
     roots and its saved Pade fit; a file of the other method is refused,
     not run over, as is one of another basis (even of the same size) or
@@ -109,6 +111,23 @@ def test_one_body_differs_from_rotate_only_by_the_dropped_ov_block(water):
     ob = _bse(water, 'ISDF', hqp='qsgw', orbitals='one-body')
     assert ob[3]['max_H_ov'] is not None and ob[3]['max_H_ov'] > 0
     assert np.max(np.abs(rot[0] - ob[0])) < OV_TOL
+
+
+def test_rpa_one_body_builds_the_same_w_on_both_factorizations(water):
+    # kernel='rpa' beside 'one-body' is the one route whose W solve_bse_scgw
+    # builds itself (in the eigenbasis of the occupied and virtual blocks) and
+    # hands in, rather than the driver's screen_at='qp': ISDF and RI must still
+    # agree, and it must differ from 'rotate' only by the dropped ov block.
+    # Measured: ISDF - RI 0.25 meV; one-body - rotate 7, 12, -11 meV.
+    ob = {m: _bse(water, m, hqp='qsgw', kernel='rpa', orbitals='one-body')
+          for m in ('ISDF', 'RI')}
+    assert np.max(np.abs(ob['ISDF'][0] - ob['RI'][0])) < ISDF_RI_TOL
+    assert abs(ob['ISDF'][3]['gap'] - ob['RI'][3]['gap']) < ISDF_RI_TOL
+    rot = _bse(water, 'RI', hqp='qsgw', kernel='rpa', orbitals='rotate')
+    assert np.max(np.abs(rot[0] - ob['RI'][0])) < OV_TOL
+    # and it is an RPA W, not the scGW one handed through
+    scgw_w = _bse(water, 'RI', hqp='qsgw', kernel='scgw', orbitals='one-body')
+    assert np.max(np.abs(scgw_w[0] - ob['RI'][0])) > 1e-3
 
 
 def test_diag_one_body_is_diag_rotate(water):
