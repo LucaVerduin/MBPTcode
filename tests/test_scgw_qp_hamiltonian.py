@@ -5,7 +5,9 @@ with Pade on the Matsubara axis exactly as the scGW run fits its own Sigma,
 so every claim here is checked against a self-energy whose answer is known:
 
   - `hermitian_sigma_diag` is the diagonal of `hermitian_sigma`, bit for bit;
-  - 'diag' converges to its own fixed point e_p = F_pp + Re Sigma_pp(e_p);
+  - 'diag' converges to its own fixed point e_p = F_pp + Re Sigma_pp(e_p),
+    and 'qsgw' to its own to tol whatever the mixing;
+  - the HOMO and LUMO reported are the levels, not positions nocc - 1, nocc;
   - 'zrenorm', the linearisation around mu, lands on the poles of G at the
     HOMO and LUMO;
   - `scgw_sigma_pade` takes a saved fit only when it records the settings
@@ -72,6 +74,40 @@ def test_diag_reaches_its_fixed_point():
     assert info['converged'] and np.array_equal(U, np.eye(NMO))
     residual = e - np.diag(F) - hermitian_sigma_diag(Z, A, e, HQP.eta)
     assert np.abs(residual).max() < HQP.tol
+
+
+def _qsgw_update(F, Z, A, e, U):
+    """The unmixed 'qsgw' map at (e, U): eigenvalues of F + mode-A Sigma."""
+    Sig = np.array([[U[:, i] @ hermitian_sigma(Z, A, e[j], HQP.eta) @ U[:, j]
+                     for j in range(NMO)] for i in range(NMO)])
+    H = F + U @ (0.5 * (Sig + Sig.T)) @ U.T
+    return np.linalg.eigvalsh(0.5 * (H + H.T))
+
+
+@pytest.mark.parametrize('mixing', [0.5, 0.1])
+def test_qsgw_reaches_its_fixed_point_to_tol_whatever_the_mixing(mixing):
+    # tol bounds the move of the unmixed update, as for 'diag'; a test on the
+    # mixed step would stop 1/mixing too early (and slow mixing needs cycles)
+    F, mu, _, Z, A = _model()
+    num = Numerics(hqp={'mixing': mixing, 'max_cycle': 400})
+    e, U, info = scgw_qp_hamiltonian(F, mu, Z, A, NOCC, kind='qsgw', numerics=num,
+                                     verbose=False)
+    assert info['converged']
+    assert np.abs(_qsgw_update(F, Z, A, e, U) - e).max() < num.hqp.tol
+
+
+def test_homo_and_lumo_are_the_levels_not_the_positions(capsys):
+    # 'diag' keeps the orbital order: with two occupied orbitals swapped the
+    # HOMO is no longer at position nocc - 1
+    F, mu, _, Z, A = _model()
+    p = np.arange(NMO)
+    p[[NOCC - 2, NOCC - 1]] = p[[NOCC - 1, NOCC - 2]]
+    perm = lambda X: X[..., p, :][..., :, p]
+    e = scgw_qp_hamiltonian(perm(F), mu, perm(Z), perm(A), NOCC, kind='diag')[0]
+    assert e[NOCC - 1] < e[:NOCC].max()
+    out = capsys.readouterr().out
+    assert f'e_HOMO = {e[:NOCC].max() * 27.211386245988:.4f} eV' in out
+    assert 'WARNING' not in out
 
 
 def test_the_iteration_reads_its_settings_from_numerics():

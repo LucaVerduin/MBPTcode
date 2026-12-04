@@ -727,16 +727,19 @@ def scgw_qp_hamiltonian(F, mu, pade_Z, pade_A, nocc, kind='diag', numerics=None,
         e, U = np.linalg.eigh(F + sig(mu))
         for it in range(max_cycle):
             # Sig[i, j] = Sigma_ij(e_j) in the current eigenbasis
+            # (Sigma u_j first: an (nmo,) vector, not (U^T Sigma) whole per j)
             Sig = np.empty((nmo, nmo))
             for j in range(nmo):
-                Sig[:, j] = U.T @ sig(e[j], eta) @ U[:, j]
+                Sig[:, j] = U.T @ (sig(e[j], eta) @ U[:, j])
             # mode A, ½[Σ_ij(e_i) + Σ_ij(e_j)], back in the C0 basis F is in
             # (F needs no round trip: U (U^T F U) U^T = F for orthogonal U)
             H_new = F + U @ (0.5 * (Sig + Sig.T)) @ U.T
+            H_new = 0.5 * (H_new + H_new.T)
+            # the move of the unmixed update, as for 'diag': measured after
+            # mixing it would be `mixing` times smaller and loosen tol by 1/mixing
+            de = np.max(np.abs(np.linalg.eigvalsh(H_new) - e))
             H = (1 - mixing) * (U @ np.diag(e) @ U.T) + mixing * H_new
-            e_new, U = np.linalg.eigh(0.5 * (H + H.T))
-            de = np.max(np.abs(e_new - e))
-            e = e_new
+            e, U = np.linalg.eigh(0.5 * (H + H.T))
             if de < tol:
                 break
         info.update(cycles=it + 1, converged=bool(de < tol))
@@ -755,12 +758,15 @@ def scgw_qp_hamiltonian(F, mu, pade_Z, pade_A, nocc, kind='diag', numerics=None,
         e, U = np.linalg.eigh(0.5 * (H + H.T))
     if 'converged' in info and not info['converged']:
         print(f'WARNING [{kind}]: H_qp not converged in {max_cycle} cycles (max |de| = {de:.1e})')
-    if not e[nocc - 1] < mu < e[nocc]:
-        print(f'WARNING [{kind}]: mu = {mu:.4f} not between e_HOMO = {e[nocc - 1]:.4f} '
-              f'and e_LUMO = {e[nocc]:.4f}')
+    # the highest occupied and lowest virtual level, not positions nocc - 1
+    # and nocc: 'diag' keeps the orbital order, which its energies may not
+    e_homo, e_lumo = e[:nocc].max(), e[nocc:].min()
+    if not e_homo < mu < e_lumo:
+        print(f'WARNING [{kind}]: mu = {mu:.4f} not between e_HOMO = {e_homo:.4f} '
+              f'and e_LUMO = {e_lumo:.4f}')
     if verbose:
         extra = (f", {info['cycles']} cycles" if 'cycles' in info else
                  f", Z in [{info['Z_range'][0]:.3f}, {info['Z_range'][1]:.3f}]" if 'Z_range' in info else '')
-        print(f'[H_qp {kind}] e_HOMO = {e[nocc - 1] * 27.211386245988:.4f} eV, '
-              f'e_LUMO = {e[nocc] * 27.211386245988:.4f} eV{extra}')
+        print(f'[H_qp {kind}] e_HOMO = {e_homo * 27.211386245988:.4f} eV, '
+              f'e_LUMO = {e_lumo * 27.211386245988:.4f} eV{extra}')
     return e, U, info
