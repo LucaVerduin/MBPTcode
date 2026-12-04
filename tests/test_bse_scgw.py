@@ -169,6 +169,29 @@ def test_a_file_without_settings_is_reused(water, capsys, tmp_path):
     assert 'Refitting Sigma' in out         # the fit records no settings either
 
 
+def test_a_setting_the_file_does_not_record_is_listed_not_compared(water, capsys, tmp_path):
+    # a file from before a setting was added to SCGW_*_SETTINGS: no crash on
+    # float(None), and no warning about a value the file never had
+    older = str(tmp_path / 'older_RI')
+    shutil.copy(water['files']['RI'] + '.h5', older + '.h5')
+    with h5py.File(older + '.h5', 'a') as f:
+        del f['scgw/settings/beta'], f['scgw/settings/A_range']
+    out = _reuse_output(water, capsys, method='RI', file=older)
+    assert 'not recorded in the file, so not compared: beta, A_range' in out
+    assert 'WARNING' not in out
+
+
+def test_the_auxbasis_is_compared_without_case(water, capsys):
+    capsys.readouterr()
+    w = water
+    solve_bse_scgw(w['mf'], w['mol'], w['nocc'], w['files']['RI'], method='RI',
+                   auxbasis=AUX.upper(), numerics=NUM, verbose=True)
+    assert 'WARNING' not in capsys.readouterr().out
+    assert not bse_scgw._setting_differs(repr('cc-pVDZ-RI'), repr('cc-pvdz-ri'), 'auxbasis')
+    assert bse_scgw._setting_differs(repr('cc-pvdz-ri'), repr('cc-pvtz-ri'), 'auxbasis')
+    assert bse_scgw._setting_differs(None, repr(1.0))      # not given: differs, no raise
+
+
 def test_kernel_and_info(water):
     scgw_w = _bse(water, 'ISDF', hqp='diag', kernel='scgw')
     rpa_w = _bse(water, 'ISDF', hqp='diag', kernel='rpa')

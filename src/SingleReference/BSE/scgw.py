@@ -87,10 +87,19 @@ def check_same_molecule(h5_file, mol):
                          f'{shift:.2e} Bohr from the saved ones (tolerance {MOL_COORD_TOL:g})')
 
 
-def _setting_differs(saved, wanted):
+#: Settings whose recorded reprs are names compared without case: pyscf reads
+#: 'cc-pVDZ-RI' and 'cc-pvdz-ri' as one basis.
+CASELESS_SETTINGS = ('auxbasis',)
+
+
+def _setting_differs(saved, wanted, name=None):
+    """Whether two recorded settings (reprs) differ: numbers to SETTINGS_RTOL,
+    anything else as text, without case for CASELESS_SETTINGS."""
+    if name in CASELESS_SETTINGS and isinstance(saved, str) and isinstance(wanted, str):
+        saved, wanted = saved.lower(), wanted.lower()
     try:
         a, b = float(saved), float(wanted)
-    except ValueError:
+    except (TypeError, ValueError):     # not numbers ('None', a name), or not given
         return saved != wanted
     return not np.isclose(a, b, rtol=SETTINGS_RTOL, atol=0.0)
 
@@ -107,7 +116,8 @@ def report_scgw_reuse(h5_file, mf, nocc, method, kwargs, verbose=True):
     a different mean field shows up there. Handed-in ISDF factors are
     compared with the saved isdf_D instead of by grid_accuracy, and a file
     made from handed-in factors is compared by grid_accuracy only when it is
-    asked for by name.
+    asked for by name. auxbasis is compared without case, and a setting the
+    file does not record (written before it was) is listed, not compared.
     Returns {name: (saved, wanted)} of the settings that differ.
     """
     if verbose:
@@ -122,8 +132,13 @@ def report_scgw_reuse(h5_file, mf, nocc, method, kwargs, verbose=True):
     beta, omega_max = ir_grid_parameters(eps, nocc, kwargs.get('beta'), kwargs.get('omega_max'))
     wanted = scgw_settings(method, beta, omega_max, kwargs)
     names = SCGW_RESULT_SETTINGS + SCGW_OTHER_SETTINGS
+    # a file written before a setting was recorded says nothing about it
+    unrecorded = [k for k in names if k not in saved]
+    names = tuple(k for k in names if k in saved)
     if verbose:
-        print('  saved scGW settings: ' + ', '.join(f'{k}={saved.get(k)}' for k in names))
+        print('  saved scGW settings: ' + ', '.join(f'{k}={saved[k]}' for k in names))
+        if unrecorded:
+            print(f'  not recorded in the file, so not compared: {", ".join(unrecorded)}')
 
     # tuple factors only: SlicedFactors hold a rank's rows, not the whole D
     handed_in = method.upper() == 'ISDF' and isinstance(kwargs.get('factors'), (tuple, list))
@@ -131,9 +146,9 @@ def report_scgw_reuse(h5_file, mf, nocc, method, kwargs, verbose=True):
     # instead), nor, unless asked for by name, when the run had them handed in
     skip_grid = handed_in or (saved.get('grid_accuracy') == repr('factors handed in')
                               and 'grid_accuracy' not in kwargs)
-    differ = {k: (saved.get(k), wanted[k]) for k in names
+    differ = {k: (saved[k], wanted[k]) for k in names
               if not (skip_grid and k == 'grid_accuracy')
-              and _setting_differs(saved.get(k), wanted[k])}
+              and _setting_differs(saved[k], wanted[k], k)}
     if handed_in:
         D, D_saved = np.asarray(kwargs['factors'][1]), lib.chkfile.load(h5_file, 'scgw/isdf_D')
         if D.shape != D_saved.shape or not np.array_equal(D, D_saved):
