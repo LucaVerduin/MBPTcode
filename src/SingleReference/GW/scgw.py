@@ -590,6 +590,19 @@ def hermitian_sigma(pade_Z, pade_A, w, eta=0.0):
     return np.real(0.5 * (s + s.T))
 
 
+def hermitian_sigma_diag(pade_Z, pade_A, w, eta=0.0):
+    """Re Sigma_pp(w_p + i eta) for every p at once, w an (nmo,) array: the
+    diagonal of `hermitian_sigma` at a different energy per orbital, with the
+    same arithmetic per element but O(nmo) work instead of O(nmo^3)."""
+    Z = np.diagonal(pade_Z, axis1=1, axis2=2)
+    A = np.diagonal(pade_A, axis1=1, axis2=2)
+    z = np.asarray(w, dtype=float) + 1j * eta
+    result = A[-1] * np.ones_like(z)
+    for i in range(len(A) - 2, -1, -1):
+        result = A[i] / (1.0 + (z - Z[i]) * result)
+    return np.real(result)
+
+
 def scgw_qp_hamiltonian(F, mu, pade_Z, pade_A, nocc, kind='diag', eta=HQP_ETA,
                         tol=HQP_TOL, max_cycle=HQP_MAX_CYCLE, mixing=HQP_MIXING,
                         deriv_step=HQP_DERIV_STEP, verbose=True):
@@ -624,7 +637,7 @@ def scgw_qp_hamiltonian(F, mu, pade_Z, pade_A, nocc, kind='diag', eta=HQP_ETA,
     if kind == 'diag':
         e = np.diag(F + sig(mu)).copy()
         for it in range(max_cycle):
-            e_new = np.array([F[p, p] + sig(e[p], eta)[p, p] for p in range(nmo)])
+            e_new = np.diag(F) + hermitian_sigma_diag(pade_Z, pade_A, e, eta)
             de = np.max(np.abs(e_new - e))
             e = (1 - mixing) * e + mixing * e_new
             if de < tol:
