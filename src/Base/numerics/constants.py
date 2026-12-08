@@ -1203,13 +1203,21 @@ HESSIAN_FD_STEP_RATIO = (2.5, 6.0)
 # Hartree-Fock 93 at (24, 15, 9, 3) and 35 at (32, 20, 12, 4).
 ISDF_HESSIAN_MIN_GRID = 'GH'
 
-# Minimum share of sum (X+Y)^2 in a BSE root's winning Gamma_i (x) Gamma_a
-# channel for the root's point-group irrep label (src/properties/
-# characters.py) to be trusted. Below this the transition amplitude is spread
-# over more than one symmetry channel -- by a distorted geometry, or by an SCF
-# that converged to a symmetry-broken solution -- and the label is not
-# meaningful.
+# Minimum share of sum (X+Y)^2 in a BSE root's winning irrep, the transition
+# amplitude projected on the symmetry orbitals (src/properties/
+# characters.py), for the root's point-group label to be trusted. Below this
+# the amplitude is spread over more than one symmetry channel -- by a
+# distorted geometry, or by an SCF that converged to a symmetry-broken
+# solution -- and the label is not meaningful.
 PURITY_FLOOR = 0.99
+
+# Hartree (5.4 meV): roots of a linear molecule closer than this are one
+# degenerate level when `characters.root_irreps` tells a Delta pair (one
+# Sigma+ and one Sigma- component in the C2v / D2h subgroup) from two Sigma
+# states. Degenerate pairs of the BSE@scGW runs (N2, CO, C2H2, C4H2,
+# aug-cc-pVXZ) split by ~1e-5 Ha; the closest distinct levels seen were 30 meV
+# apart (N2 1Sigma_g+ / 1Sigma_u+).
+DEGENERATE_ROOT_TOL = 2e-4
 
 # Quasiparticle-orbital character (`properties.characters`). The window of
 # canonical orbitals Pipek-Mezey localizes, on the orbital's own side of the

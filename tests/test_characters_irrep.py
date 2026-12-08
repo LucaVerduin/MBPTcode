@@ -20,6 +20,7 @@ import sys
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 import numpy as np
+import pytest
 from pyscf import gto, scf, tdscf
 
 from src.properties import characters                              # noqa: E402
@@ -103,3 +104,131 @@ def test_select_missing_irrep_returns_none_not_raise():
     assert _labels_equal(labels_missing, labels)
     available = sorted({r['irrep'] for r in labels_missing})
     assert available == ['A1', 'A2', 'B1', 'B2']
+
+
+N2 = 'N 0 0 0.5488; N 0 0 -0.5488'
+
+
+def _n2_tda(nstates=8):
+    """N2/6-31G/RHF in the D2h subgroup, the lowest TDA singlets: Sigma_u-,
+    a Delta_u pair, a Pi_g pair, ... -- degenerate pi orbitals and roots."""
+    mol = gto.M(atom=N2, basis='6-31g', verbose=0)
+    msym, fold, note = characters.symmetry_frame(mol)
+    mf = scf.RHF(msym)
+    mf.conv_tol = 1e-12
+    mf.kernel()
+    td = tdscf.TDA(mf)
+    td.nstates, td.conv_tol = nstates, 1e-10
+    td.kernel()
+    X = np.stack([np.asarray(x).ravel() for x, y in td.xy], axis=1)
+    return msym, fold, note, mf, mol.nelectron // 2, np.asarray(td.e), X
+
+
+def _rotate_degenerate_pairs(mf, nocc, X, angle=0.4):
+    """The same states in orbitals whose degenerate pairs are rotated by
+    `angle`: C' = C R, X' = R_occ^T X R_virt -- what an SCF run without
+    symmetry returns, made reproducible."""
+    e = mf.mo_energy
+    R = np.eye(len(e))
+    p = 0
+    while p < len(e) - 1:
+        if abs(e[p + 1] - e[p]) < 1e-6:
+            c, s = np.cos(angle), np.sin(angle)
+            R[np.ix_([p, p + 1], [p, p + 1])] = [[c, -s], [s, c]]
+            p += 2
+        else:
+            p += 1
+    nvirt = len(e) - nocc
+    X2 = np.stack([(R[:nocc, :nocc].T @ X[:, k].reshape(nocc, nvirt)
+                    @ R[nocc:, nocc:]).ravel() for k in range(X.shape[1])], axis=1)
+    return mf.mo_coeff @ R, X2
+
+
+def test_linear_molecule_is_folded_to_sigma_pi_delta():
+    """N2 is labelled in D2h and folded back: the lowest TDA singlets are
+    Sigma_u-, Delta_u (2), Pi_g (2), Pi_u (2), Sigma_u+, each pure. The
+    Delta_u pair is one Sigma_u+ and one Sigma_u- component in D2h; without
+    `omega` it is not paired and stays named by its components."""
+    msym, fold, note, mf, nocc, omega, X = _n2_tda()
+    assert note == 'D2h (folded from Dooh)'
+    labels = characters.root_irreps(msym, mf.mo_coeff, nocc, X, None, fold=fold, omega=omega)
+    assert [r['irrep'] for r in labels] == ['Sigma_u-', 'Delta_u', 'Delta_u', 'Pi_g', 'Pi_g',
+                                            'Pi_u', 'Pi_u', 'Sigma_u+']
+    assert np.allclose([r['purity'] for r in labels], 1.0, rtol=0, atol=1e-10)
+    unpaired = characters.root_irreps(msym, mf.mo_coeff, nocc, X, None, fold=fold)
+    assert {r['irrep'] for r in unpaired[1:3]} <= {'Sigma_u+', 'Sigma_u-'}
+
+
+def test_rotated_degenerate_orbitals_give_the_same_pure_labels():
+    """The same N2 states in orbitals whose degenerate pi pairs are rotated by
+    0.4 rad (an SCF without symmetry returns such a rotation): `root_irreps`
+    gives the same labels, purity 1, and the same Delta_u pair, while
+    `orbital_irreps` (pyscf's label_orb_symm) refuses the orbitals.
+
+    Not vacuous: weighting |X|^2 by per-orbital irrep weights instead of
+    projecting the amplitude (the incoherent sum the module docstring
+    describes) was checked once to drop the purities on these rotated
+    orbitals to 0.51 (Sigma_u-), 0.74 (Delta_u) and 0.57 (Sigma_u+).
+    """
+    msym, fold, note, mf, nocc, omega, X = _n2_tda()
+    ref = characters.root_irreps(msym, mf.mo_coeff, nocc, X, None, fold=fold, omega=omega)
+    C2, X2 = _rotate_degenerate_pairs(mf, nocc, X)
+    with pytest.raises(ValueError, match='not symmetrized'):
+        characters.orbital_irreps(msym, C2)
+    weights, _ = characters.orbital_irrep_weights(msym, C2)
+    assert weights.max(axis=1).min() < 0.99          # the rotation really mixes them
+    got = characters.root_irreps(msym, C2, nocc, X2, None, fold=fold, omega=omega)
+    assert [r['irrep'] for r in got] == [r['irrep'] for r in ref]
+    assert np.allclose([r['purity'] for r in got], 1.0, rtol=0, atol=1e-10)
+    assert characters.impure(got) == []
+
+
+def test_symmetry_frame_labels_in_the_abelian_subgroup():
+    """Water is labelled in C2v, unfolded; NH3 (C3v) in its abelian subgroup
+    Cs, which the note says; C1 is not labelled (msym None, with the reason)."""
+    water = gto.M(atom=WATER_ROUNDED_LOW, basis='sto-3g', verbose=0)
+    msym, fold, note = characters.symmetry_frame(water)
+    assert msym.groupname == 'C2v' and fold is None and note == 'C2v'
+    hs = [('H', (0.9377 * np.sin(t), 0.9377 * np.cos(t), -0.2737))
+          for t in np.radians([0.0, 120.0, 240.0])]           # exact C3 axis
+    nh3 = gto.M(atom=[('N', (0.0, 0.0, 0.1173))] + hs, basis='sto-3g', verbose=0)
+    msym, fold, note = characters.symmetry_frame(nh3)
+    assert msym.groupname == 'Cs' and fold is None and note == 'Cs (abelian subgroup of C3v)'
+    c1 = gto.M(atom='N 0 0 0; H 1.0 0 0; O -0.3 1.1 0.2; F 0.2 -0.4 1.3', spin=1,
+               basis='sto-3g', verbose=0)                     # no symmetry at all
+    msym, fold, note = characters.symmetry_frame(c1)
+    assert msym is None and 'C1' in note
+
+
+def _labels_without_symmetry(mol, nstates):
+    """TDA singlets of an SCF run WITHOUT symmetry (as BSE@scGW's), labelled."""
+    msym, fold, note = characters.symmetry_frame(mol)
+    mf = scf.RHF(mol)
+    mf.conv_tol = 1e-12
+    mf.kernel()
+    td = tdscf.TDA(mf)
+    td.nstates, td.conv_tol = nstates, 1e-10
+    td.kernel()
+    X = np.stack([np.asarray(x).ravel() for x, y in td.xy], axis=1)
+    return characters.root_irreps(msym, mf.mo_coeff, mol.nelectron // 2, X, None,
+                                  fold=fold, omega=np.asarray(td.e))
+
+
+@pytest.mark.parametrize('turn', ['water', 'n2'])
+def test_labels_do_not_depend_on_the_orientation(turn):
+    """A turned molecule gets the same labels, all pure, from an SCF without
+    symmetry: water tilted out of its standard frame, and N2 off the z axis
+    (folded to Sigma / Pi / Delta all the same). pyscf builds the symmetry
+    orbitals along the molecule's axes, not the input's."""
+    c, s = np.cos(0.3), np.sin(0.3)
+    R = np.array([[1, 0, 0], [0, c, -s], [0, s, c]]) @ np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+    atom = WATER_ROUNDED_LOW if turn == 'water' else N2
+    mol = gto.M(atom=atom, basis='6-31g', verbose=0)
+    x = mol.atom_coords() @ R
+    turned = gto.M(atom=[(mol.atom_symbol(i), x[i]) for i in range(mol.natm)],
+                   unit='Bohr', basis='6-31g', verbose=0)
+    ref, got = _labels_without_symmetry(mol, 8), _labels_without_symmetry(turned, 8)
+    assert [r['irrep'] for r in got] == [r['irrep'] for r in ref]
+    assert np.allclose([r['purity'] for r in got], 1.0, rtol=0, atol=1e-8)
+    if turn == 'n2':
+        assert 'Delta_u' in [r['irrep'] for r in got]
