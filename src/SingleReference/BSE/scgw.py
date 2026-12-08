@@ -27,6 +27,7 @@ from src.SingleReference.GW.scgw import (BSE_HQP_KINDS, SCGW_OTHER_SETTINGS,
                                          scgw_qp_hamiltonian, scgw_settings,
                                          scgw_sigma_pade, solve_qp_energy_scgw)
 from src.SingleReference.LinearResponse.linear_response import static_screened_coulomb_aux
+from src.properties.characters import root_irreps, symmetry_frame
 
 
 def _scgw_h5_state(path, method='ISDF'):
@@ -243,7 +244,14 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
     plus 'e_qp' and 'U' (eigenpairs of H_qp in C0), 'mo_coeff', 'gap' (QP gap,
     Ha), 'max_H_ov' (for 'one-body'), 'hqp_info', 'hqp', 'kernel',
     'orbitals', 'method', 'h5_file' and 'sigma_pade' ('saved' or 'refit',
-    `scgw_sigma_pade`).
+    `scgw_sigma_pade`), and the point-group labels of the roots: 'irreps',
+    `characters.root_irreps` in the orbitals the BSE was solved in (per root
+    its irrep, purity, dominant i -> a; Sigma / Pi / Delta for a linear
+    molecule), None when `characters.symmetry_frame` cannot label the
+    molecule, and 'symmetry', the group the labels are in or why there are
+    none. The saved MOs come from an SCF without symmetry, so a degenerate
+    pair is an arbitrary rotation; the labels project the amplitude and do
+    not mind.
     """
     method, kernel, orbitals = method.upper(), kernel.lower(), orbitals.lower()
     if method not in ('ISDF', 'RI'):
@@ -370,7 +378,15 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
     if info.get('davidson_flags'):
         print(f'WARNING [BSE@scGW {hqp}]: Davidson flags {info["davidson_flags"]}')
 
+    # point-group labels of the roots, in the orbitals X and Y are in
+    msym, fold, sym_note = symmetry_frame(mol)
+    irreps = None if msym is None else root_irreps(msym, mf_x.mo_coeff, nocc, X, Y,
+                                                    fold=fold, omega=omega)
+    if verbose and msym is None:
+        print(f'[BSE@scGW] {sym_note}')
+
     info.update(e_qp=e_qp, U=U, mo_coeff=mf_x.mo_coeff, gap=float(gap), max_H_ov=max_H_ov,
                 hqp_info=hqp_info, hqp=str(hqp).lower(), kernel=kernel, orbitals=orbitals,
-                method=method, h5_file=h5_file, sigma_pade=sigma_pade)
+                method=method, h5_file=h5_file, sigma_pade=sigma_pade,
+                irreps=irreps, symmetry=sym_note)
     return omega, X, Y, info

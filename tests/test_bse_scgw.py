@@ -14,6 +14,9 @@ F and Pade-continued Sigma into a static H_qp and solves the BSE through
     drops, and 'diag' has no off-diagonal part, so the two coincide there;
   - kernel='rpa' beside 'one-body', whose W is built here rather than in the
     driver, agrees between ISDF and RI;
+  - every root carries a pure point-group label (water: C2v, the lowest
+    root 1B1), the same on both factorizations and in the rotated orbitals
+    of 'qsgw' as in the HF orbitals of 'diag';
   - a second call reuses the .h5 instead of rerunning scGW, with the same
     roots and its saved Pade fit; a file of the other method is refused,
     not run over, as is one of another basis (even of the same size) or
@@ -33,6 +36,7 @@ import pytest
 from pyscf import gto, scf
 
 import src.SingleReference.BSE.scgw as bse_scgw
+from src.Base.numerics.constants import PURITY_FLOOR
 from src.Base.numerics.numerics import Numerics
 from src.SingleReference.BSE.scgw import solve_bse_scgw
 from src.SingleReference.GW.scgw import solve_qp_energy_scgw
@@ -222,6 +226,23 @@ def test_kernel_and_info(water):
                 'exciton_descriptors', 'davidson_flags', 'hqp_info', 'h5_file'):
         assert key in info, key
     assert len(info['oscillator_strength']) == NUM.bse.nroots
+
+
+@pytest.mark.parametrize('hqp', ['diag', 'qsgw'])
+def test_roots_carry_point_group_labels(water, hqp):
+    """Each root is labelled in C2v, purely (the amplitude sits in one
+    irrep), the lowest one B1 (1b1 -> 4a1), and both factorizations give the
+    same labels -- in the HF orbitals of 'diag' and the H_qp-rotated ones of
+    'qsgw' alike."""
+    labels = {}
+    for method in ('ISDF', 'RI'):
+        info = _bse(water, method, hqp=hqp)[3]
+        assert info['symmetry'] == 'C2v'
+        assert len(info['irreps']) == NUM.bse.nroots
+        assert min(r['purity'] for r in info['irreps']) > PURITY_FLOOR
+        labels[method] = [r['irrep'] for r in info['irreps']]
+    assert labels['ISDF'] == labels['RI']
+    assert labels['RI'][0] == 'B1'
 
 
 @pytest.mark.parametrize('saved, asked', [('ISDF', 'RI'), ('RI', 'ISDF')])
