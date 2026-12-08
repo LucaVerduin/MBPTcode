@@ -27,7 +27,7 @@ from src.SingleReference.GW.scgw import (BSE_HQP_KINDS, SCGW_OTHER_SETTINGS,
                                          scgw_qp_hamiltonian, scgw_settings,
                                          scgw_sigma_pade, solve_qp_energy_scgw)
 from src.SingleReference.LinearResponse.linear_response import static_screened_coulomb_aux
-from src.properties.characters import root_irreps, symmetry_frame
+from src.SingleReference.common.state_symmetry import root_irreps, symmetry_frame
 
 
 def _scgw_h5_state(path, method='ISDF'):
@@ -245,9 +245,9 @@ def solve_bse_scgw(mf, mol, nocc, save_file, method='ISDF', auxbasis=None, facto
     Ha), 'max_H_ov' (for 'one-body'), 'hqp_info', 'hqp', 'kernel',
     'orbitals', 'method', 'h5_file' and 'sigma_pade' ('saved' or 'refit',
     `scgw_sigma_pade`), and the point-group labels of the roots: 'irreps',
-    `characters.root_irreps` in the orbitals the BSE was solved in (per root
+    `state_symmetry.root_irreps` in the orbitals the BSE was solved in (per root
     its irrep, purity, dominant i -> a; Sigma / Pi / Delta for a linear
-    molecule), None when `characters.symmetry_frame` cannot label the
+    molecule), None when `state_symmetry.symmetry_frame` cannot label the
     molecule, and 'symmetry', the group the labels are in or why there are
     none. The saved MOs come from an SCF without symmetry, so a degenerate
     pair is an arbitrary rotation; the labels project the amplitude and do

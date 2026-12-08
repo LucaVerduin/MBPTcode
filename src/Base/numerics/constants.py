@@ -1212,11 +1212,12 @@ ISDF_HESSIAN_MIN_GRID = 'GH'
 PURITY_FLOOR = 0.99
 
 # Hartree (5.4 meV): roots of a linear molecule closer than this are one
-# degenerate level when `characters.root_irreps` tells a Delta pair (one
-# Sigma+ and one Sigma- component in the C2v / D2h subgroup) from two Sigma
-# states. Degenerate pairs of the BSE@scGW runs (N2, CO, C2H2, C4H2,
-# aug-cc-pVXZ) split by ~1e-5 Ha; the closest distinct levels seen were 30 meV
-# apart (N2 1Sigma_g+ / 1Sigma_u+).
+# degenerate level when `root_irreps` (src/SingleReference/common/
+# state_symmetry.py) tells a Delta pair -- one Sigma+ and one Sigma-
+# component in the C2v / D2h subgroup -- from two Sigma states. Degenerate
+# pairs of the BSE@scGW runs (N2, CO, C2H2, C4H2, aug-cc-pVXZ) split by ~1e-5
+# Ha; the closest distinct levels seen were 30 meV apart (N2 1Sigma_g+ /
+# 1Sigma_u+).
 DEGENERATE_ROOT_TOL = 2e-4
 
 # Quasiparticle-orbital character (`properties.characters`). The window of
