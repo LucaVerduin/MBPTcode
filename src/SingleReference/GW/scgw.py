@@ -155,7 +155,7 @@ def scgw_settings(method, beta, omega_max, kwargs):
 
 
 def _solve_qp_energy_scgw(mf, mol, nocc, skip_scf=False, method='ISDF', grid_kind='IR', save_file=None,
-                          save_sigma=False, save_W0=False, **kwargs):
+                          save_sigma=False, save_W0=False, sigma0_file=None, **kwargs):
     """Self-consistent GW on IR grids, up to (not including) the real axis.
 
     Starts from the mean-field G0 and iterates Sigma and F to
@@ -183,6 +183,13 @@ def _solve_qp_energy_scgw(mf, mol, nocc, skip_scf=False, method='ISDF', grid_kin
         its W0, a naux^2 copy, and only the latest is kept, so the one
         written is that of the last Sigma build, from the converged G.
         Ignored without save_file.
+    sigma0_file: if given, the first Sigma build, Sigma[G0] -- the one-shot
+        G0W0 self-energy of the mean-field start -- is written to this .h5
+        (pyscf chkfile, key 'g0w0': sigma_mo on omega_points, F_mo = diag
+        of the mean-field orbital energies, and mu) as soon as it is built,
+        also with skip_scf. A file of its own rather than save_file: it is
+        (n_omega, nmo, nmo) complex, like save_sigma, and meant to be read
+        and dropped. Independent of save_file.
     method: 'ISDF' (separable factors) or 'RI' (plain RI three-index
         tensor, needs `auxbasis`); see `calc_new_sigma`.
     kwargs: `factors` (precomputed output of `separable_factors`) or
@@ -278,6 +285,9 @@ def _solve_qp_energy_scgw(mf, mol, nocc, skip_scf=False, method='ISDF', grid_kin
     print(f'Trace gamma_G0: {np.trace(gamma)}, expected nocc: {nocc}\n')
 
     sigma_new = calc_new_sigma(G0, grid_f, grid_b, X_mo=X_mo, D=D, B=B, method=method)
+    if sigma0_file is not None:
+        lib.chkfile.save(sigma0_file, 'g0w0', {'sigma_mo': sigma_new, 'F_mo': F_bare, 'mu': mu,
+                                               'omega_points': freq_points})
 
     h_mo = mf.mo_coeff.T @ mf.get_hcore(mol) @ mf.mo_coeff
     e_nuc = mol.energy_nuc()
@@ -502,7 +512,8 @@ def solve_qp_energy_scgw(mf, mol, nocc, ref_file=None, method='ISDF', grid_kind=
         the saved 'scgw/sigma_mo' (refitted), or else from 'scgw/pade'
         (the saved fit, used as is). mf and mol must be those of that run.
     save_file: if given, (w_real, A, mu) is also written there as CSV.
-    save_sigma, save_W0: passed on to `_solve_qp_energy_scgw` through kwargs.
+    save_sigma, save_W0, sigma0_file: passed on to `_solve_qp_energy_scgw`
+        through kwargs.
     save_pade: also write the Pade fit of Sigma to save_file + '.h5' under
         'scgw/pade' (see `pack_pade`), enough to redo A(omega), e.g. at a
         smaller eta, without Sigma. Smaller than sigma_mo, but fixes the
