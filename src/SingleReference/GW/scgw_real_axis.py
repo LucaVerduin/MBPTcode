@@ -43,23 +43,27 @@ def trace_Greal_from_pade(freq_points, Z, A, F, eta, chunk=PADE_EVAL_CHUNK):
     return tr_G
 
 def diag_Greal_from_pade(freq_points, Z, A, F, eta, U=None, chunk=PADE_EVAL_CHUNK):
-    """Diagonal of G(z) at z = omega + i.eta, (nfreq, nmo), in the basis of
-    the (real, orthonormal) columns of U; U=None is the MO basis F is in.
+    """Diagonal of G(z) at z = omega + i.eta, (nfreq, ncol), in the basis of
+    the (real, orthonormal) columns of U, (nmo, ncol); U=None is the MO basis
+    F is in (ncol = nmo).
 
     As trace_Greal_from_pade, Sigma(z) comes from the Pade fit, chunk
-    frequencies at a time; the sum over the last axis is Tr[G]. With U,
-    G U = M^-1 U is one solve, the cost of the inverse itself, and
-    (U^T G U)_ii = sum_j U_ji (G U)_ji, so U^T G U is never formed.
+    frequencies at a time; with all nmo columns the sum over the last axis
+    is Tr[G]. With U, G U = M^-1 U is one solve, the cost of the inverse
+    itself (less for a few columns), and (U^T G U)_ii = sum_j U_ji (G U)_ji,
+    so U^T G U is never formed. The full matrix Sigma enters either way:
+    fewer columns only means fewer diagonal elements are returned.
     """
     eye = np.eye(F.shape[0])
-    diag_G = np.empty((len(freq_points), F.shape[0]), dtype=complex)
+    ncol = F.shape[0] if U is None else U.shape[1]
+    diag_G = np.empty((len(freq_points), ncol), dtype=complex)
     for start in range(0, len(freq_points), chunk):
         z = np.asarray(freq_points[start:start + chunk]) + 1j*eta
         M = z[:, None, None]*eye - F - pade_eval_elementwise(z, Z, A)
         if U is None:
             diag_G[start:start + chunk] = np.diagonal(np.linalg.inv(M), axis1=1, axis2=2)
         else:
-            GU = np.linalg.solve(M, np.broadcast_to(U, M.shape))
+            GU = np.linalg.solve(M, np.broadcast_to(U, (len(z),) + U.shape))
             diag_G[start:start + chunk] = (U * GU).sum(axis=-2)
     return diag_G
 

@@ -9,6 +9,11 @@ import numpy as np
 import scipy.integrate
 import scipy.signal
 
+# The largest |weight| one quasiparticle can have when an accidentally
+# degenerate group is split into one quasiparticle per orbital: Z <= 1, plus
+# room for the trapezoid weight of a peak on a sloping background.
+MAX_SINGLE_WEIGHT = 1.3
+
 
 def analyze_peaks(w_real, A, eta, w_step, min_qp_weight=0.7, verbose=True):
     """Quasiparticle peaks of the spectral function A(omega).
@@ -94,12 +99,24 @@ def analyze_orbital_peaks(w_real, A_diag, eps_F, mu, eta, w_step, min_qp_weight=
     0.05, see `analyze_peaks`) are its satellites. Weights are integrals over
     the window, so for an orbital near or past its edge they are cut.
 
+    A group of several orbitals whose largest peak fails that test is not one
+    level: its eps_F are only accidentally close (common among the dense
+    diffuse states of an augmented basis, e.g. a diffuse state within 1e-5 Ha
+    of a pi* level), and it holds several quasiparticles, one per orbital,
+    each with Z ~ 1. Every peak with min_qp_weight <= |weight| <=
+    MAX_SINGLE_WEIGHT is then one of them: strongest first, it goes to the
+    free member whose A_i is largest at the peak, with degeneracy 1. Without
+    this, the group's largest peak divided by the degeneracy (e.g. 0.98 / 2)
+    drops every quasiparticle of the group. A peak heavier than
+    MAX_SINGLE_WEIGHT holds more than one state and stays dropped, as before.
+
     Returns (qpes, info): qpes (nmo,) the quasiparticle energy of every
-    orbital (that of its group; nan if none is kept), and info a dict of
-    (nmo,) arrays 'weights' (the group's quasiparticle weight, as with
-    analysis='sum'), 'Z' (weights / degeneracy), 'negative' (a dip),
-    'degeneracy', 'group' (group index), plus 'satellites', one list of
-    (w, weight) per group.
+    orbital (that of its group, or its own in a split group; nan if none is
+    kept), and info a dict of (nmo,) arrays 'weights' (the group's
+    quasiparticle weight, as with analysis='sum'; the orbital's own in a split
+    group), 'Z' (weights / degeneracy), 'negative' (a dip), 'degeneracy'
+    (1 in a split group), 'group' (group index), 'split' (the orbital's group
+    was split), plus 'satellites', one list of (w, weight) per group.
     """
     nmo = len(eps_F)
     # Groups: consecutive eps_F (sorted) closer than degen_tol.
@@ -111,6 +128,7 @@ def analyze_orbital_peaks(w_real, A_diag, eps_F, mu, eta, w_step, min_qp_weight=
     w_best = np.full(nmo, np.nan)       # also for dropped groups, for the printout
     negative = np.zeros(nmo, dtype=bool)
     degeneracy = np.bincount(group)[group]
+    split = np.zeros(nmo, dtype=bool)
     satellites = []
 
     for g in range(n_groups):
@@ -121,12 +139,34 @@ def analyze_orbital_peaks(w_real, A_diag, eps_F, mu, eta, w_step, min_qp_weight=
             satellites.append([])
             continue
         best = np.argmax(np.abs(wt))
-        satellites.append([(q[k], wt[k]) for k in range(len(q)) if k != best])
         w_best[members] = q[best]
         weights[members] = wt[best]
         negative[members] = neg[best]
-        if abs(wt[best]) / len(members) >= min_qp_weight:
-            qpes[members] = q[best]
+        if abs(wt[best]) / len(members) >= min_qp_weight or len(members) == 1:
+            if abs(wt[best]) / len(members) >= min_qp_weight:
+                qpes[members] = q[best]
+            satellites.append([(q[k], wt[k]) for k in range(len(q)) if k != best])
+            continue
+
+        # Accidentally close eps_F: one quasiparticle per orbital (docstring).
+        free = list(members)
+        taken = []
+        for k in np.argsort(-np.abs(wt)):
+            if not free or abs(wt[k]) < min_qp_weight:
+                break
+            if abs(wt[k]) > MAX_SINGLE_WEIGHT:
+                continue
+            at = np.argmin(np.abs(w_real - q[k]))
+            i = max(free, key=lambda j: abs(A_diag[at, j]))
+            free.remove(i)
+            taken.append(k)
+            qpes[i] = w_best[i] = q[k]
+            weights[i] = wt[k]
+            negative[i] = neg[k]
+            degeneracy[i] = 1
+            split[i] = True
+        satellites.append([(q[k], wt[k]) for k in range(len(q))
+                           if k not in (taken or [best])])
 
     Z = weights / degeneracy
 
@@ -135,14 +175,17 @@ def analyze_orbital_peaks(w_real, A_diag, eps_F, mu, eta, w_step, min_qp_weight=
     print(f'  {"orbitals":>9} {"eps_F (Ha)":>11} {"w_qp (Ha)":>11} {"Z":>7}  satellites')
     for g in range(n_groups):
         members = np.flatnonzero(group == g)
-        i = members[0]
-        if np.isnan(weights[i]):
+        if np.isnan(weights[members[0]]):
             continue    # no peak in the window
-        orbs = f'{i}' if len(members) == 1 else f'{i}-{members[-1]}'
-        status = '' if not np.isnan(qpes[i]) else '  dropped'
         sats = ', '.join(f'{w:.4f} [{wt:.4f}]' for w, wt in satellites[g])
-        print(f'  {orbs:>9} {eps_F[i]:11.5f} {w_best[i]:11.6f} {Z[i]:7.3f}'
-              f'{"  (negative peak)" if negative[i] else ""}{status}  {sats}')
+        # a split group prints one line per orbital, the others one per group
+        rows = [[i] for i in members] if split[members].any() else [members]
+        for row in rows:
+            i = row[0]
+            orbs = f'{i}' if len(row) == 1 else f'{i}-{row[-1]}'
+            status = ('  dropped' if np.isnan(qpes[i]) else '') + ('  (split group)' if split[members].any() else '')
+            print(f'  {orbs:>9} {eps_F[i]:11.5f} {w_best[i]:11.6f} {Z[i]:7.3f}'
+                  f'{"  (negative peak)" if negative[i] else ""}{status}  {sats}')
 
     # The orbital order of F (occupied below mu) should survive Sigma: a
     # quasiparticle on the other side of mu than its orbital means levels
@@ -153,4 +196,5 @@ def analyze_orbital_peaks(w_real, A_diag, eps_F, mu, eta, w_step, min_qp_weight=
               f'other side of mu than eps_F.')
 
     return qpes, {'weights': weights, 'Z': Z, 'negative': negative,
-                  'degeneracy': degeneracy, 'group': group, 'satellites': satellites}
+                  'degeneracy': degeneracy, 'group': group, 'split': split,
+                  'satellites': satellites}
